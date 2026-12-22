@@ -10,18 +10,19 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
 
-  <link rel="stylesheet" href="css/app.css?v=20261118c">
-  <link rel="stylesheet" href="css/system-redesign.css?v=20261118c">
-  <link rel="stylesheet" href="css/mobile.css?v=20261118c">
-  <link rel="stylesheet" href="css/mobile-fixes.css?v=20261118c">
-  <link rel="stylesheet" href="css/dashboard-mobile-fix.css?v=20261118c">
-  <link rel="stylesheet" href="css/dashboard-redesign.css?v=20261118c">
-  <link rel="stylesheet" href="css/analise-gerente-redesign.css?v=20261118c">
-  <link rel="stylesheet" href="css/tooltips.css?v=20261118c">
-  <link rel="stylesheet" href="css/tema-video-game.css?v=20261118c">
-  <link rel="stylesheet" href="css/tema-futebol.css?v=20261118c">
-  <link rel="stylesheet" href="css/seletor-topo.css?v=20261118c">
-  <link rel="stylesheet" href="css/transicao-topo.css?v=20261118c">
+  <link rel="stylesheet" href="css/app.css?v=20261221a">
+  <link rel="stylesheet" href="css/system-redesign.css?v=20261221a">
+  <link rel="stylesheet" href="css/mobile.css?v=20261221a">
+  <link rel="stylesheet" href="css/mobile-fixes.css?v=20261221a">
+  <link rel="stylesheet" href="css/dashboard-mobile-fix.css?v=20261221a">
+  <link rel="stylesheet" href="css/dashboard-redesign.css?v=20261221a">
+  <link rel="stylesheet" href="css/analise-gerente-redesign.css?v=20261221a">
+  <link rel="stylesheet" href="css/tooltips.css?v=20261221a">
+  <link rel="stylesheet" href="css/tema-video-game.css?v=20261221a">
+  <link rel="stylesheet" href="css/tema-futebol.css?v=20261221a">
+  <link rel="stylesheet" href="css/futebol-prestacao.css?v=20261221a">
+  <link rel="stylesheet" href="css/seletor-topo.css?v=20261221a">
+  <link rel="stylesheet" href="css/transicao-topo.css?v=20261221a">
   <script>
     /* Transição (js/transicao-topo.js): se a página foi recarregada por uma troca de ramo/empresa ou logo após o login,
        cobre a tela até o sistema ficar pronto. Trava de segurança: libera sozinha em 6 s. */
@@ -178,6 +179,45 @@
   
 
 
+</nav>
+
+<!-- Prestações Futebol (grupo) -->
+<button class="sb-item sb-group" data-group="fut" aria-expanded="false" aria-label="Prestações" title="Prestações">
+  <span class="ico" aria-hidden="true">
+    <svg viewBox="0 0 15 15" fill="currentColor" stroke="none" style="fill:currentColor;stroke:none"><path d="M7.5.75c4.06 0 6.75 3.39 6.75 6.75c0 3.65-2.89 6.62-6.51 6.75H7.5C3.77 14.25.75 11.23.75 7.5C.75 3.5 4.08.75 7.5.75m1.37 8.99H6.14l-1.08 1.41l.76 1.81c.53.16 1.1.25 1.68.25c.59 0 1.15-.09 1.69-.25l.76-1.81zm2.89-3.34l-1.75.58l-.75 2.33l1.13 1.48l1.96-.28c.51-.81.82-1.76.86-2.78zm-8.51 0L1.79 7.75c.05 1 .35 1.94.85 2.75l1.98.29l1.13-1.48L5 6.98zM9.5 2.15l-1.71.97v1.9l1.99 1.44l1.8-.6l.38-1.91c-.63-.8-1.48-1.43-2.46-1.8M3.05 3.93l.37 1.92l1.8.6l1.99-1.44V3.12L5.5 2.16a5.7 5.7 0 0 0-2.45 1.77"/></svg>
+  </span>
+  <span class="label">Prestações</span>
+  <span class="chev" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></span>
+</button>
+
+<nav class="sb-sub" data-sub="fut" hidden>
+  <button class="sb-subitem" data-ramo="FUTEBOL" data-tab="fut-semana" data-perm="fut_view" aria-label="Prestação da semana" title="Prestação da semana">
+    <span class="ico" aria-hidden="true">
+      <svg viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg>
+    </span>
+    <span class="label">Prestação da semana</span>
+  </button>
+
+  <button class="sb-subitem" data-ramo="FUTEBOL" data-tab="fut-fechamento" data-perm="fut_view" aria-label="Fechamento" title="Fechamento da semana">
+    <span class="ico" aria-hidden="true">
+      <svg viewBox="0 0 24 24"><path d="M9 12l2 2 4-4M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0z"/></svg>
+    </span>
+    <span class="label">Fechamento</span>
+  </button>
+
+  <button class="sb-subitem" data-ramo="FUTEBOL" data-tab="fut-vales" data-perm="fut_view" aria-label="Vales" title="Vales do futebol">
+    <span class="ico" aria-hidden="true">
+      <svg viewBox="0 0 24 24"><path d="M2 8.5a3.5 3.5 0 1 1 7 0v7a3.5 3.5 0 1 0 7 0V6M14 4l3 3-3 3"/></svg>
+    </span>
+    <span class="label">Vales</span>
+  </button>
+
+  <button class="sb-subitem" data-ramo="FUTEBOL" data-tab="fut-cadastro" data-perm="fut_view" aria-label="Cadastro Futebol" title="Cadastro de gerentes, redes e configurações do futebol">
+    <span class="ico" aria-hidden="true">
+      <svg viewBox="0 0 24 24"><path d="M16 20v-1.5a3.5 3.5 0 0 0-3.5-3.5h-5A3.5 3.5 0 0 0 4 18.5V20M10 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zM18 8v6M15 11h6"/></svg>
+    </span>
+    <span class="label">Cadastro Futebol</span>
+  </button>
 </nav>
 
 
@@ -427,9 +467,9 @@
 })();
 </script>
         <!-- Seletores do topo (ramo e empresa) em menu próprio; carrega aqui para aparecer na hora -->
-        <script src="js/seletor-topo.js?v=20261118c"></script>
+        <script src="js/seletor-topo.js?v=20261221a"></script>
         <!-- Transição (portal) ao trocar de ramo ou de empresa; logo após o seletor -->
-        <script src="js/transicao-topo.js?v=20261118c"></script>
+        <script src="js/transicao-topo.js?v=20261221a"></script>
         
 
     </header>
@@ -1475,6 +1515,20 @@ function pgDivAddFromForm(){
 
     <section id="pageVgCadastro" class="container hidden" data-perm="vg_view" data-ramo="VG">
       <div id="vgCadRoot"></div>
+    </section>
+
+    <!-- ====== PRESTAÇÃO FUTEBOL (js/futebol/fut-app.js) ====== -->
+    <section id="pageFutSemana" class="container hidden" data-perm="fut_view" data-ramo="FUTEBOL">
+      <div id="futSemanaRoot"></div>
+    </section>
+    <section id="pageFutFechamento" class="container hidden" data-perm="fut_view" data-ramo="FUTEBOL">
+      <div id="futFechamentoRoot"></div>
+    </section>
+    <section id="pageFutVales" class="container hidden" data-perm="fut_view" data-ramo="FUTEBOL">
+      <div id="futValesRoot"></div>
+    </section>
+    <section id="pageFutCadastro" class="container hidden" data-perm="fut_view" data-ramo="FUTEBOL">
+      <div id="futCadastroRoot"></div>
     </section>
 
     <section id="pageFinanceiro" class="container hidden" data-perm="financeiro_view">
@@ -3180,45 +3234,53 @@ function pgDivAddFromForm(){
 
 <!-- JS externo -->
 
-<script src="js/utils.js?v=20261118c"></script>
-<script src="js/empresa-shim.js?v=20261118c"></script>
-<script src="js/auth-rbac.js?v=20261118c" ></script>
-<script src="js/api-supabase.js?v=20261118c"></script>
-<script src="js/prestacoes-supabase.js?v=20261118c" defer></script>
-<script src="js/supabase-init.js?v=20261118c"></script>
-<script src="js/config-supabase.js?v=20261118c"></script>
-<script src="js/auth-supabase-adapter.js?v=20261118c"></script>
-<script src="js/sync-manager.js?v=20261118c" defer></script>
-<script src="js/nav.js?v=20261118c"></script>
-<script src="js/core.js?v=20261118c" defer></script>
-<script src="js/gerentes.js?v=20261118c"></script>
-<script src="js/fichas.js?v=20261118c" defer></script>
-<script src="js/maquinas.js?v=20261118c" defer></script>
-<script src="js/estoque.js?v=20261118c" defer></script>
-<script src="js/pecas.js?v=20261118c" defer></script>
-<script src="js/bobinas.js?v=20261118c" defer></script>
-<script src="js/empresas-page.js?v=20261118c" defer></script>
-<script src="js/ramo-empresa.js?v=20261118c" defer></script>
-<script src="js/mapa.js?v=20261118c" defer></script>
-<script src="js/tooltips.js?v=20261118c" defer></script>
-<script src="js/saldo-acumulado.js?v=20261118c"></script>
-<script src="js/saldo-acumulado-ui.js?v=20261118c"></script>
-<script src="ajuste-saldo-manual.js?v=20261118c"></script>
-<script src="js/prestacoes.js?v=20261118c" defer></script>
-<script src="js/relatorios.js?v=20261118c" defer></script>
-<script src="js/financeiro.js?v=20261118c" defer></script>
-<script src="js/despesas.js?v=20261118c" defer></script>
-<script src="js/video-game.js?v=20261118c" defer></script>
-<script src="js/dashboard.js?v=20261118c" defer></script>
-<script src="js/users-page.js?v=20261118c" defer></script>
-<script src="js/auth.js?v=20261118c" defer></script>
-<script src="js/boot.js?v=20261118c" defer></script>
-<script src="js/ai.js?v=20261118c" defer></script>
-<script src="js/audit-log.js?v=20261118c"></script>
-<script src="js/audit-auto.js?v=20261118c"></script>
-<script src="js/historico.js?v=20261118c" defer></script>
-<script src="js/analise-gerente.js?v=20261118c"></script>
-<script src="js/tema-sazonal.js?v=20261118c"></script>
+<script src="js/utils.js?v=20261221a"></script>
+<script src="js/empresa-shim.js?v=20261221a"></script>
+<script src="js/auth-rbac.js?v=20261221a" ></script>
+<script src="js/api-supabase.js?v=20261221a"></script>
+<script src="js/prestacoes-supabase.js?v=20261221a" defer></script>
+<script src="js/supabase-init.js?v=20261221a"></script>
+<script src="js/config-supabase.js?v=20261221a"></script>
+<script src="js/auth-supabase-adapter.js?v=20261221a"></script>
+<script src="js/sync-manager.js?v=20261221a" defer></script>
+<script src="js/nav.js?v=20261221a"></script>
+<script src="js/core.js?v=20261221a" defer></script>
+<script src="js/gerentes.js?v=20261221a"></script>
+<script src="js/fichas.js?v=20261221a" defer></script>
+<script src="js/maquinas.js?v=20261221a" defer></script>
+<script src="js/estoque.js?v=20261221a" defer></script>
+<script src="js/pecas.js?v=20261221a" defer></script>
+<script src="js/bobinas.js?v=20261221a" defer></script>
+<script src="js/empresas-page.js?v=20261221a" defer></script>
+<script src="js/ramo-empresa.js?v=20261221a" defer></script>
+<script src="js/mapa.js?v=20261221a" defer></script>
+<script src="js/tooltips.js?v=20261221a" defer></script>
+<script src="js/saldo-acumulado.js?v=20261221a"></script>
+<script src="js/saldo-acumulado-ui.js?v=20261221a"></script>
+<script src="ajuste-saldo-manual.js?v=20261221a"></script>
+<script src="js/prestacoes.js?v=20261221a" defer></script>
+<script src="js/relatorios.js?v=20261221a" defer></script>
+<script src="js/financeiro.js?v=20261221a" defer></script>
+<script src="js/despesas.js?v=20261221a" defer></script>
+<script src="js/video-game.js?v=20261221a" defer></script>
+<script src="js/futebol/fut-motor.js?v=20261221a" defer></script>
+<script src="js/futebol/fut-semente.js?v=20261221a" defer></script>
+<script src="js/futebol/fut-nucleo.js?v=20261221a" defer></script>
+<script src="js/futebol/fut-relatorios.js?v=20261221a" defer></script>
+<script src="js/futebol/fut-imagem.js?v=20261221a" defer></script>
+<script src="js/futebol/fut-pdf.js?v=20261221a" defer></script>
+<script src="js/futebol/fut-dados.js?v=20261221a" defer></script>
+<script src="js/futebol/fut-app.js?v=20261221a" defer></script>
+<script src="js/dashboard.js?v=20261221a" defer></script>
+<script src="js/users-page.js?v=20261221a" defer></script>
+<script src="js/auth.js?v=20261221a" defer></script>
+<script src="js/boot.js?v=20261221a" defer></script>
+<script src="js/ai.js?v=20261221a" defer></script>
+<script src="js/audit-log.js?v=20261221a"></script>
+<script src="js/audit-auto.js?v=20261221a"></script>
+<script src="js/historico.js?v=20261221a" defer></script>
+<script src="js/analise-gerente.js?v=20261221a"></script>
+<script src="js/tema-sazonal.js?v=20261221a"></script>
 
 
 

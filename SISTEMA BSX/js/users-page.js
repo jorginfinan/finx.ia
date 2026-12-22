@@ -39,6 +39,10 @@
       ['vg_view','Video game (ver)'],
       ['vg_edit','Video game (lançar e configurar)'],
     ]},
+    { title: 'Prestação Futebol', items: [
+      ['fut_view','Ver'],
+      ['fut_edit','Lançar / editar'],
+    ]},
     { title: 'Despesas', items: [
       ['despesas_view','Despesas (ver)'],
       ['despesas_edit','Despesas (editar)'],

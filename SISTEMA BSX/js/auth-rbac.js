@@ -344,6 +344,10 @@ console.log('📦 Script de correções carregado. Execute as funções conforme
     'vg_view':           ['vg_view'],
     'vg_edit':           ['vg_edit'],
 
+    // Prestação Futebol
+    'fut_view':          ['fut_view'],
+    'fut_edit':          ['fut_edit'],
+
     // Despesas
     'despesas_view':     ['despesas_view','despesas'],
     'despesas_edit':     ['despesas_edit'],

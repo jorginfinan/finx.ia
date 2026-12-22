@@ -21,7 +21,12 @@
     // alias retro-compatível
     'maquinas-bobinas':      'pageBobinasLanc',
     'maquinas-mapa':         'pageMapa',
-    'empresas':              'pageEmpresas'
+    'empresas':              'pageEmpresas',
+    // Prestação Futebol (js/futebol/fut-app.js)
+    'fut-semana':            'pageFutSemana',
+    'fut-fechamento':        'pageFutFechamento',
+    'fut-vales':             'pageFutVales',
+    'fut-cadastro':          'pageFutCadastro'
   };
 
   function pageIdFor(key){

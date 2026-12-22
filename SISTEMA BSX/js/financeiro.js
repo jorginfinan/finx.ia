@@ -369,6 +369,12 @@ window.__legadoCobre = async function (prest, pg) {
 
 // Prestação salva no banco no formato usado pelos helpers ({ id, ini, fim, pagamentos }) ou null
 window.__carregarPrestacaoSalva = async function (prestId) {
+  // FUTEBOL: pagamento da Prestação Futebol (prestacao_id 'FUT:<empresa>') fica em fut_estado.
+  // Sem o módulo carregado dá erro ("tente novamente"), nunca retira a pendência como corrigida.
+  if (String(prestId || '').startsWith('FUT:')) {
+    if (!window.FutebolBanco?.prestacaoParaFinanceiro) throw new Error('módulo Futebol não carregado');
+    return await window.FutebolBanco.prestacaoParaFinanceiro(prestId);
+  }
   const client = window.SupabaseAPI?.client;
   if (!client || !prestId) throw new Error('sem conexão');
   const { data, error } = await client.from('prestacoes')
@@ -1740,6 +1746,9 @@ window.fmtData = fmtData; // Expõe globalmente
 // ===== RENDERIZAÇÃO DE PENDÊNCIAS =====
 
 
+// FUTEBOL: a lista fica acessível para quem cria pendências (Futebol, Video game e sync já chamam window.renderFinPendencias)
+window.renderFinPendencias = renderFinPendencias;
+
 function renderFinPendencias(){
   const box = document.getElementById('finPendenciasBox');
   if(!box) return;
@@ -2107,7 +2116,8 @@ function renderFinPendencias(){
           valor: Number(p.valorConfirm) || 0,
           status: statusFinal,
           forma: p.forma || (ehSaida ? 'PIX' : 'PRESTAÇÃO'),
-          categoria: (p.modalidade === 'VG' ? 'Video game' : 'Prestação de contas') + (ehSaida ? ' (SAÍDA)' : ' (ENTRADA)'),
+          // FUTEBOL: modalidade FUTEBOL → 'Futebol (SAÍDA)'/'Futebol (ENTRADA)'; JB e VG continuam iguais
+          categoria: (p.modalidade === 'FUTEBOL' ? 'Futebol' : p.modalidade === 'VG' ? 'Video game' : 'Prestação de contas') + (ehSaida ? ' (SAÍDA)' : ' (ENTRADA)'),
           modalidade: p.modalidade || 'JB',
           data: p.data || (new Date()).toISOString().slice(0,10),
           // ✅ CRÍTICO: herda a company da pendência para não gravar no caixa errado
@@ -3039,7 +3049,10 @@ console.log('[Financeiro] Módulo carregado e pronto');
     setTimeout(function() {
       try {
         if (typeof syncPendenciasFromPrest === 'function') {
-          syncPendenciasFromPrest();
+          // FUTEBOL: depois de recarregar as pendências do banco, desenha de novo (pagamento enviado de outro aparelho)
+          Promise.resolve(syncPendenciasFromPrest()).then(function () {
+            if (typeof renderFinPendencias === 'function') renderFinPendencias();
+          }).catch(function () {});
         }
         if (typeof renderFinPendencias === 'function') {
           renderFinPendencias();

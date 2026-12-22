@@ -125,11 +125,14 @@
       console.warn('[router] acesso negado à rota', key, 'perm:', need);
   
       // acha uma rota de fallback que o usuário pode ver
-      const candidates = ['inicio','home','prest','prest-rel','prest-fech','fin','desp','cad','users'];
+      // FUTEBOL: inclui a Prestação da semana e só escolhe página do ramo da empresa aberta
+      // (página de outro ramo mandaria de volta ao início e ficaria indo e voltando)
+      const candidates = ['inicio','home','prest','prest-rel','prest-fech','fut-semana','fin','desp','cad','users'];
       const fallback = candidates.find(k => {
         const pid = pageIdFor(k);
         const pel = pid && document.getElementById(pid);
         if (!pel) return false;
+        if (window.RamoEmpresa && !window.RamoEmpresa.permite(pel)) return false;
         const pneed = pel.getAttribute('data-perm');
         return !pneed || (window.UserAuth?.can?.(pneed) === true);
       }) || 'inicio';

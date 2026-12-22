@@ -36,11 +36,20 @@
     return empresa.toUpperCase();
   }
   
+  // Nome aceito: as empresas de sempre (EMPRESAS) e qualquer empresa cadastrada em Cadastros › Empresas
+  // (ex.: a empresa do Futebol). Vazio, muito longo ou com "__" (separador do prefixo do armazenamento)
+  // continua indo para a empresa padrão, como antes.
+  function nomeEmpresaValido(empresa) {
+    const v = String(empresa == null ? '' : empresa).trim().toUpperCase();
+    if (!v || v.length > 60 || v.includes('__') || /[\u0000-\u001f]/.test(v)) return null;
+    return v;
+  }
+
   // Função para trocar empresa
   function setCompany(empresa) {
-    const valor = EMPRESAS.includes(empresa.toUpperCase()) 
-      ? empresa.toUpperCase() 
-      : DEFAULT;
+    const valor = EMPRESAS.includes(String(empresa || '').toUpperCase())
+      ? String(empresa).toUpperCase()
+      : (nomeEmpresaValido(empresa) || DEFAULT);
     
     originalSetItem(EMPRESA_KEY, valor);
     

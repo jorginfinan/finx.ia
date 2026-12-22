@@ -97,15 +97,26 @@
     });
   }
 
-  function injectCompaniesBlock(afterEl, selected = []) {
-    page.querySelector('#companiesBlock')?.remove();
+  // Empresas do cadastro (Cadastros › Empresas), com o ramo de cada uma. Enquanto o banco não responde
+  // (ou se falhar), vale a lista fixa COMPANIES, como antes.
+  // Cada empresa tem um ramo: dar acesso a "BETPLAY" (JB) não dá acesso à empresa do Futebol.
+  const NOMES_RAMO = { JB: 'JB', VG: 'Video game', FUTEBOL: 'Futebol' };
+  const ORDEM_RAMOS = ['JB', 'VG', 'FUTEBOL'];
+  let empresasDoBanco = null;   // [{ nome, ramo }]
 
-    const blk = document.createElement('div');
-    blk.id = 'companiesBlock';
-    blk.className = 'perm-grid';
-    blk.style.gridColumn = '1 / -1';
-    blk.style.marginTop = '12px';
+  function empresasParaMarcar(selecionadas) {
+    const base = empresasDoBanco || COMPANIES.map(nome => ({ nome, ramo: null }));
+    // Empresa já liberada para o usuário que não está na lista (inativa/renomeada): continua aparecendo
+    // marcada, para salvar não tirar o acesso sem querer
+    const vistas = new Set(base.map(e => String(e.nome).toUpperCase()));
+    const extras = (selecionadas || [])
+      .filter(s => s && !vistas.has(String(s).toUpperCase()))
+      .map(s => ({ nome: String(s), ramo: null, fora: true }));
+    return base.concat(extras);
+  }
 
+  function preencherCompaniesBlock(blk, selected, todas) {
+    blk.innerHTML = '';
     const title = document.createElement('strong');
     title.textContent = 'Empresas permitidas';
     title.style.gridColumn = '1 / -1';
@@ -118,24 +129,43 @@
     const cbAll = document.createElement('input');
     cbAll.type = 'checkbox';
     cbAll.id = 'compAll';
-    cbAll.checked = !selected || selected.length === 0;
+    cbAll.checked = !!todas;
     labAll.appendChild(cbAll);
     labAll.appendChild(document.createTextNode(' Todas'));
     blk.appendChild(labAll);
 
-    // individuais
-    COMPANIES.forEach(c => {
+    const caixa = c => {
       const lab = document.createElement('label');
       const cb = document.createElement('input');
       cb.type = 'checkbox';
       cb.className = 'comp';
-      cb.value = c;
-      cb.checked = selSet.has(c);
+      cb.value = c.nome;
+      cb.checked = selSet.has(String(c.nome).toUpperCase());
       if (cbAll.checked) cb.disabled = true;
       lab.appendChild(cb);
-      lab.appendChild(document.createTextNode(' ' + c));
+      lab.appendChild(document.createTextNode(' ' + c.nome));
       blk.appendChild(lab);
-    });
+    };
+
+    // individuais: separadas por ramo quando o cadastro informa o ramo
+    const lista = empresasParaMarcar([...selSet]);
+    const comRamo = lista.some(e => e.ramo);
+    if (!comRamo) {
+      lista.forEach(caixa);
+    } else {
+      // igual ao seletor do topo: sem ramo = JB; empresa fora do cadastro vai para "Outras"
+      const ramoDe = e => (e.fora ? '' : (NOMES_RAMO[e.ramo] ? e.ramo : 'JB'));
+      const grupos = ORDEM_RAMOS.concat(['']);
+      grupos.forEach(r => {
+        const doRamo = lista.filter(e => ramoDe(e) === r);
+        if (!doRamo.length) return;
+        const sub = document.createElement('em');
+        sub.textContent = r ? NOMES_RAMO[r] : 'Outras';
+        sub.style.cssText = 'grid-column:1 / -1; font-style:normal; font-size:12px; font-weight:600; opacity:.75; margin-top:4px;';
+        blk.appendChild(sub);
+        doRamo.forEach(caixa);
+      });
+    }
 
     cbAll.addEventListener('change', () => {
       blk.querySelectorAll('input.comp').forEach(i => {
@@ -143,8 +173,46 @@
         if (cbAll.checked) i.checked = false;
       });
     });
+  }
 
-    afterEl.parentNode.insertBefore(blk, afterEl.nextSibling);
+  function injectCompaniesBlock(afterEl, selected = []) {
+    // tira só o bloco anterior deste mesmo formulário (o de criar e o de editar são formulários diferentes)
+    const pai = afterEl.parentNode;
+    Array.from(pai.children).filter(el => el.id === 'companiesBlock').forEach(el => el.remove());
+
+    const blk = document.createElement('div');
+    blk.id = 'companiesBlock';
+    blk.className = 'perm-grid';
+    blk.style.gridColumn = '1 / -1';
+    blk.style.marginTop = '12px';
+    preencherCompaniesBlock(blk, selected, !selected || selected.length === 0);
+
+    pai.insertBefore(blk, afterEl.nextSibling);
+  }
+
+  // Quando a lista do banco chega, redesenha os blocos abertos mantendo o que estava marcado
+  function atualizarBlocosAbertos() {
+    document.querySelectorAll('#companiesBlock').forEach(blk => {
+      const todas = !!blk.querySelector('#compAll')?.checked;
+      const marcadas = Array.from(blk.querySelectorAll('input.comp:checked')).map(i => i.value);
+      preencherCompaniesBlock(blk, marcadas, todas);
+    });
+  }
+
+  async function carregarEmpresasDoBanco(tentativas = 40) {
+    const api = window.SupabaseAPI?.empresas;
+    if (!api?.getAll) {
+      if (tentativas > 0) setTimeout(() => carregarEmpresasDoBanco(tentativas - 1), 250);
+      return;
+    }
+    try {
+      const lista = await api.getAll({ ativasApenas: true });
+      if (!Array.isArray(lista) || !lista.length) return;   // sem resposta: fica a lista fixa
+      empresasDoBanco = lista
+        .filter(e => e && String(e.nome || '').trim())
+        .map(e => ({ nome: String(e.nome).trim(), ramo: e.ramo || null }));
+      atualizarBlocosAbertos();
+    } catch (_) { /* fica a lista fixa */ }
   }
 
   function collectPerms(rootEl) {
@@ -342,6 +410,7 @@ async function renderTable() {
   // ---------- criação ----------
   makePermGrid(permGridEl, []);
   injectCompaniesBlock(permGridEl, []);
+  carregarEmpresasDoBanco();
 
   form.addEventListener('submit', async (ev) => {
     ev.preventDefault();
@@ -367,7 +436,8 @@ async function renderTable() {
       const r = await window.UserAuth.createUser({
         username, password, role: 'operador', perms, companies
       });
-      if (!r?.ok) {
+      // o cadastro no banco devolve o usuário criado (com id); o modo antigo devolvia { ok }
+      if (!(r?.ok || r?.id)) {
         alert(r?.msg || 'Falha ao criar usuário');
         return;
       }

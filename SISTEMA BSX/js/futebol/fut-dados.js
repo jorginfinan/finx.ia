@@ -245,6 +245,23 @@
     return { ok: true, estado: vazio ? null : d, versao: Number(reg.versao) || 0, empresaId: emp.id };
   }
 
+  // Só LEITURA (resumo do Início): mesma leitura do carregarEstado, mas NÃO fixa a empresa
+  // e não grava nada. Com a prestação já aberta nesta aba, lê a empresa dela.
+  async function lerEstado() {
+    const emp = await empresaParaLer();
+    const { data } = await rodar('fut_estado',
+      client().from('fut_estado').select('dados, versao').eq('empresa_id', emp.id).limit(1));
+    const reg = lista(data)[0];
+    if (!reg) return { ok: true, estado: null, versao: 0, empresaId: emp.id, empresaNome: emp.nome };
+    let d = reg.dados;
+    if (d && typeof d === 'object' && !Array.isArray(d) && '__gravacao' in d) {
+      d = Object.assign({}, d);
+      delete d.__gravacao;
+    }
+    const vazio = !d || typeof d !== 'object' || Array.isArray(d) || !Object.keys(d).length;
+    return { ok: true, estado: vazio ? null : d, versao: Number(reg.versao) || 0, empresaId: emp.id, empresaNome: emp.nome };
+  }
+
   // Marca aleatória gravada junto com os dados: reconhece uma gravação nossa cuja resposta se perdeu
   function novoToken() {
     let t = '';
@@ -817,6 +834,7 @@
       return { ok: true, empresaId: e.id, empresaNome: e.nome };
     }),
     carregarEstado: seguro('carregar a prestação', carregarEstado),
+    lerEstado: seguro('ler a prestação', lerEstado),
     salvarEstado: seguro('salvar a prestação', salvarEstado),
     arquivarSemana: seguro('guardar a semana fechada', arquivarSemana),
     listarSemanas: seguro('listar as semanas anteriores', listarSemanas),

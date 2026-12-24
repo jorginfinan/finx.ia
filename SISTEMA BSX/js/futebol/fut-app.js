@@ -1,7 +1,9 @@
 /* =====================================================================
    PRESTAÇÃO FUTEBOL — TELAS (js/futebol/fut-app.js)
-   Global: window.PrestacaoFutebol = { abrir(tela), recarregar() }
+   Global: window.PrestacaoFutebol = { abrir(tela, intencao?), recarregar() }
            tela = 'semana' | 'fechamento' | 'vales' | 'cadastro'
+           intencao (Início): { filtro, gaveta: id da cobrança, fechAba } → vai para a tela pelo roteador
+           e aplica quando a prestação estiver pronta (só navegação: nunca lança nada)
    Ganchos do roteador (js/nav.js): window.onShow_pageFutSemana etc.
 
    3 peças em todas as telas: LINHA (.ft-item) · GAVETA (.ft-gaveta) · FOLHA (.ft-folha).
@@ -45,13 +47,15 @@
   const LIVRE = new Set(['ir', 'ir-pagamentos', 'menu', 'filtro', 'enviar-proxima', 'abrir-cob', 'fechar-gaveta', 'fechar-folha', 'nav', 'aba',
     'ver-conta', 'copiar-img', 'copiar-msg', 'baixar-img', 'desfazer-toast', 'pdf-baixar', 'pdf-compartilhar', 'fech-aba', 'vf', 'abrir-vale',
     'cad-aba', 'cad-filtro', 'abrir-ger', 'abrir-rede', 'abrir-faixa', 'secao', 'mais-login', 'hist-abrir', 'hist-recarregar',
-    'tentar-de-novo', 'recarregar', 'perdidos-ok', 'avisos-ok', 'recarregar-pagina', 'conferi']);
+    'tentar-de-novo', 'recarregar', 'perdidos-ok', 'avisos-ok', 'recarregar-pagina', 'conferi', 'compartilhar-img', 'lembrar',
+    'fundo-folha', 'fech-ir', 'ir-financeiro', 'rel-tipo', 'ver-logins', 'ver-zerados']);
   const FOLHA_LIVRE = new Set(['imagem', 'relatorio', 'historico', 'pdf']);
   // Ações que mudam a prestação (salvam no banco). Dinheiro e PDF salvam por conta própria.
   const GRAVA = new Set(['ignorar-bloco', 'desfazer-ignorar', 'vincular-bloco', 'ok-inativar', 'reativar', 'cancelar-inativacao', 'sim-enviada',
-    'nao-enviada', 'img-colada', 'copiar-msg-avancar', 'enviar-mobile', 'ja-mandei', 'rm-campo', 'rm-avulsa', 'sp-auto', 'ok-ajuste',
-    'ok-devendo', 'ok-datas', 'ok-vale', 'ok-quitar', 'desfazer-quitacao', 'ok-corrigir-vale', 'ok-excluir-vale', 'ok-fechar', 'ok-reabrir', 'ok-neg',
-    'salvar-ger', 'salvar-rede', 'salvar-faixa', 'add-conta', 'rm-conta']);
+    'nao-enviada', 'img-colada', 'copiar-msg-avancar', 'enviar-mobile', 'ja-mandei', 'rm-campo', 'rm-avulsa', 'sp-auto', 'sp-sinal', 'ok-ajuste',
+    'ok-devendo', 'ok-datas', 'ok-vale', 'ok-quitar', 'desfazer-quitacao', 'ok-corrigir-vale', 'ok-corrigir-valor-vale', 'ok-excluir-vale', 'ok-fechar', 'ok-reabrir', 'ok-neg',
+    'salvar-ger', 'salvar-rede', 'salvar-faixa', 'add-conta', 'rm-conta', 'ok-desp-planilha', 'ok-editar-desp', 'dv-cadastro',
+    'ok-corrigir-login', 'voltar-lido']);
   const INICIO_OK = new Set(['tentar-de-novo', 'comecar-semente', 'comecar-vazio', 'recarregar', 'recarregar-pagina']);
 
   // ---------------------------------------------------------------- utilitários (sem depender do núcleo)
@@ -65,17 +69,34 @@
   const espera = ms => new Promise(r => setTimeout(r, ms));
   const cssEsc = s => (window.CSS && typeof window.CSS.escape === 'function') ? window.CSS.escape(String(s)) : String(s).replace(/["\\]/g, '\\$&');
   const mobile = () => { try { return !!(window.matchMedia && window.matchMedia('(max-width: 900px)').matches); } catch (_) { return false; } };
+  const podeCompartilharImg = () => mobile() && !!window.navigator && typeof window.navigator.share === 'function';
   const agora = () => new Date().toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
   // A prestação de segunda é da semana que terminou no domingo: a primeira semana começa nela
   function diaDaSemanaPassada() { const d = new Date(); d.setDate(d.getDate() - 7); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; }
   function hoje() { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; }
   const temPermissao = () => { try { return !!(window.UserAuth && typeof window.UserAuth.can === 'function' && window.UserAuth.can('fut_edit') === true); } catch (_) { return false; } };
+  // atalho para o Financeiro (aprovar pagamentos): só para quem vê o Financeiro
+  const podeFinanceiro = () => { try { return !!(window.UserAuth && typeof window.UserAuth.can === 'function' && window.UserAuth.can('financeiro_view') === true && typeof window.showPage === 'function'); } catch (_) { return false; } };
   // empresa trocada em outra aba → só consulta até recarregar a página
   const podeEditar = () => !app.empresaMudou && temPermissao();
   const ramoAtual = () => { try { return window.RamoEmpresa && typeof window.RamoEmpresa.atual === 'function' ? window.RamoEmpresa.atual() : null; } catch (_) { return null; } };
   function audit(acao, dados) { try { const p = window.AuditLog?.log?.(acao, dados || {}); if (p && typeof p.catch === 'function') p.catch(() => {}); } catch (_) { /* sem auditoria */ } }
+  // login do PDF corrigido à mão (ou de volta ao lido): bloco, login, antes e depois (em reais, como os outros eventos)
+  const reaisVL = x => ({ venda: x.producao / 100, liquido: x.liquido / 100 });
+  function auditarCorrecaoPdf(r) {
+    audit('fut_pdf_login_corrigido', { bloco: r.bloco, login: r.login, antes: reaisVL(r.antes), depois: reaisVL(r.depois), lido: reaisVL(r.lido),
+      voltouAoLido: !!r.voltou, semana: st.semana.ini });
+  }
   const semTags = t => String(t || '').replace(/<[^>]+>/g, '');
   const MAI = t => String(t || '').toUpperCase();
+  // "2026-12-22T14:05:00.000Z" → "22/12" (dia daqui); inválido → ''
+  const dataCurta = iso => { const d = iso ? new Date(iso) : null; return d && !Number.isNaN(d.getTime()) ? d.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' }) : ''; };
+  // Data do recebimento ('AAAA-MM-DD', dia daqui): "2026-12-19" → "19/12"; dia em que foi lançado (criadoEm) no horário daqui
+  const ehDia = s => /^\d{4}-\d{2}-\d{2}$/.test(String(s || ''));
+  const diaBR = s => (ehDia(s) ? `${s.slice(8, 10)}/${s.slice(5, 7)}` : '');
+  const diaLocal = iso => { const d = iso ? new Date(iso) : null; return d && !Number.isNaN(d.getTime()) ? `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}` : ''; };
+  // a data escolhida, só quando é outro dia que não o do lançamento (recebimento antigo / mesmo dia: '')
+  const dataRecDiferente = o => { const l = o && ehDia(o.data) ? diaLocal(o.criadoEm) : ''; return l && o.data !== l ? diaBR(o.data) : ''; };
 
   // ---------------------------------------------------------------- estado do app
   let N = null, st = null;           // núcleo e estado (trocados juntos em trocarEstado)
@@ -93,7 +114,7 @@
   const ui = {
     tela: 'semana', filtro: 'todas', busca: '',
     gaveta: null, folha: null, menu: null,
-    pdfConferido: false, etapa: {}, ultimaConta: {}, verConta: false, spEdit: null, fechAba: 'recebimentos',
+    pdfConferido: false, etapa: {}, ultimaConta: {}, verConta: false, verLogins: false, verZerados: false, spEdit: null, ajEdit: null, dvEdit: null, fechAba: 'recebimentos',
     cadAba: 'gerentes', cadFiltro: 'ativos', cadBusca: '', valeFiltro: 'abertos', valeGer: '', valeBusca: '',
     rascunho: null, rascRede: null, rascFaixa: null,
     semanas: null, arquivos: {}, lendoPdf: false, perdidos: null, avisos: null, renderDepois: false,
@@ -103,15 +124,23 @@
   const geradosSemTentar = new Set();  // códigos gerados aqui que ainda não foram mandados ao caixa
   const confirmados = { caixa: new Map(), estornos: new Map() };   // REC → { codigo, tx } · REC → estorno (o caixa confirmou)
   const avisadosDesfeitos = new Set(); // pagamentos desfeitos no Financeiro já avisados (semana fechada)
+  // PNG das imagens da gaveta aberta, feito antes do toque: "id|visao" → { sig, blob, url } (ver prepararPng)
+  const pngs = new Map();
 
   function trocarEstado(estado, versao) {
     N = window.FutebolNucleo.criar(estado, window.FutebolMotor);
-    st = N.st;
+    st = N.st; ui.enviada = null;
     if (versao !== undefined) app.versao = versao;
   }
   function limparUi() {
     ui.gaveta = null; ui.folha = null; ui.menu = null; ui.rascunho = null; ui.rascRede = null; ui.rascFaixa = null; ui.spEdit = null;
+    ui.ajEdit = null; ui.dvEdit = null;
+    ui.enviada = null;
+    for (const k of [...pngs.keys()]) soltarPng(k);
   }
+  // Conta de costume (S5): a última usada com a cobrança (ou nos avulsos: cobId null), só se ainda existir
+  const lembrada = (cobId, sentido) => (N && typeof N.contaLembrada === 'function' ? N.contaLembrada(cobId, sentido) : null);
+  const lembrar = (cobId, sentido, conta) => { if (N && typeof N.lembrarConta === 'function') N.lembrarConta(cobId, sentido, conta); };
 
   // ---------------------------------------------------------------- textos
   const valorTexto = (c, grande) => c > 0 ? `<span class="ft-v pos">${grande ? 'GERENTE PAGA' : 'Gerente paga'} <b>${grande ? brl(c) : num(c)}</b></span>`
@@ -172,9 +201,24 @@
     return livre > 0 ? { rotulo: 'Pagar', falta: livre } : null;
   }
   const temAviso = (calc, cob) => cob.gerencias.some(gid => ((calc.res[gid] || {}).avisos || []).length);
-  const assinaturaPdf = () => st.pdfInfo ? `${st.pdfInfo.diferenca}|${st.pdfInfo.naoAtribuidos.length}|${st.pdfInfo.duplicados.length}` : '';
+  // PDF repetido ou gerado antes do fim da semana (marcado ao importar): pede "Conferi, continuar" antes de enviar
+  const conferirPdf = () => (st.pdfMeta && Array.isArray(st.pdfMeta.conferir) ? st.pdfMeta.conferir : []);
+  const assinaturaPdf = () => st.pdfInfo ? `${st.pdfInfo.diferenca}|${st.pdfInfo.naoAtribuidos.length}|${st.pdfInfo.duplicados.length}${conferirPdf().length ? '|' + conferirPdf().map(x => x.tipo).join(',') : ''}` : '';
   const pdfConferido = () => !!ui.pdfConferido && ui.pdfConferido === assinaturaPdf();
-  const podeEnviar = () => st.pdf && st.pdfInfo && (st.pdfInfo.confere || pdfConferido());
+  const podeEnviar = () => st.pdf && st.pdfInfo && ((st.pdfInfo.confere && !conferirPdf().length) || pdfConferido());
+  // Compara o PDF novo com o da semana passada (marca guardada ao começar a semana) e com a data da semana.
+  // Semana passada sem a marca (de antes desta versão) não compara.
+  function conferirDoPdf(totalBanca, meta) {
+    const out = [], gerado = String((meta && meta.gerado) || ''), ant = st.pdfAnterior;
+    if (ant && ant.totalBanca && totalBanca && ant.ini < st.semana.ini && ant.totalBanca.liquido === totalBanca.liquido
+      && ant.totalBanca.producao === totalBanca.producao && String(ant.gerado || '') === gerado) {
+      out.push({ tipo: 'repetido', texto: `Este PDF é igual ao da semana passada (${ant.rotulo || ant.ini}).` });
+    }
+    // gerado até o domingo da semana: o PDF não pode ter a semana inteira (gerado bem depois não avisa)
+    const d = /^(\d{2})\/(\d{2})\/(\d{4})(?:\s+(\d{1,2}:\d{2}))?/.exec(gerado);
+    if (d && `${d[3]}-${d[2]}-${d[1]}` <= st.semana.fim) out.push({ tipo: 'cedo', texto: `Gerado em ${d[1]}/${d[2]}${d[4] ? ' ' + d[4] : ''}, antes do fim da semana: é a semana certa?` });
+    return out;
+  }
   function textoAbertas(calc) {
     const ab = calc.cobs.filter(c => c.baixa.status !== 'pago' && (c.total !== 0 || (st.baixas[c.id] || []).length));
     if (!ab.length) return '';
@@ -212,9 +256,15 @@
     arquivo.hidden = true;
     arquivo.setAttribute('data-ft-arquivo', '');
     arquivo.setAttribute('aria-hidden', 'true');
-    el.appendChild(camada); el.appendChild(toastEl); el.appendChild(arquivo);
+    const planilha = document.createElement('input');
+    planilha.type = 'file';
+    planilha.accept = '.xlsx,.xls,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,text/csv';
+    planilha.hidden = true;
+    planilha.setAttribute('data-ft-planilha', '');
+    planilha.setAttribute('aria-hidden', 'true');
+    el.appendChild(camada); el.appendChild(toastEl); el.appendChild(arquivo); el.appendChild(planilha);
     ligarEventos(el, true);
-    C = { raiz: el, camada, toast: toastEl, arquivo };
+    C = { raiz: el, camada, toast: toastEl, arquivo, planilha };
     return C;
   }
   function prepararRaiz(tela) {
@@ -245,6 +295,7 @@
   }
   function render() {
     agendado = false; ui.renderDepois = false;
+    agendarVoltar();
     garantirCamadas();
     const raiz = prepararRaiz(ui.tela);
     if (!raiz) return;
@@ -252,7 +303,10 @@
     const sel = chave && ativo && 'selectionStart' in ativo ? [ativo.selectionStart, ativo.selectionEnd] : null;
     const corpoGav = C.camada.querySelector ? C.camada.querySelector('.ft-gaveta-corpo') : null;
     const rolagem = corpoGav ? corpoGav.scrollTop : 0;
+    const corpoFol = C.camada.querySelector ? C.camada.querySelector('.ft-folha-corpo') : null;
+    const rolFolha = corpoFol && ui.folha && ui.folha === C.folhaDesenhada ? corpoFol.scrollTop : 0;
     for (const t of NOMES_TELA) { const r = raizDe(t); if (r && r !== raiz && r.innerHTML) r.innerHTML = ''; }
+    zerarCanvas(C.camada);                 // as imagens da camada antiga soltam a memória antes de serem trocadas
     if (app.fase !== 'pronto' || !N) {
       raiz.innerHTML = cabecalho() + telaInicio();
       C.camada.innerHTML = '';
@@ -268,6 +322,10 @@
     desenhar(C.camada, calc);
     const novoCorpo = C.camada.querySelector ? C.camada.querySelector('.ft-gaveta-corpo') : null;
     if (rolagem && novoCorpo) novoCorpo.scrollTop = rolagem;
+    const novoFol = C.camada.querySelector ? C.camada.querySelector('.ft-folha-corpo') : null;
+    if (rolFolha && novoFol) novoFol.scrollTop = rolFolha;
+    C.folhaDesenhada = novoFol ? ui.folha : null;
+    agendarPngs();
     if (chave) {
       const seletor = `[data-ft-k="${cssEsc(chave)}"]`;
       const el = (raiz.querySelector && raiz.querySelector(seletor)) || (C.camada.querySelector && C.camada.querySelector(seletor));
@@ -283,6 +341,7 @@
         if (!info || typeof window.desenharImagemFutebol !== 'function') return;
         const img = window.desenharImagemFutebol(info);
         cv.width = img.width; cv.height = img.height; cv.getContext('2d').drawImage(img, 0, 0);
+        zerar(img);                        // o canvas temporário não fica preso na memória
       } catch (e) { console.error('[Futebol] imagem', e); }
     });
     el.querySelectorAll('canvas[data-ft-rel]').forEach(cv => {
@@ -294,6 +353,62 @@
         cv.width = img.width; cv.height = img.height; cv.getContext('2d').drawImage(img, 0, 0);
       } catch (e) { console.error('[Futebol] relatório', e); }
     });
+  }
+
+  // ---------------------------------------------------------------- "voltar" do celular
+  // No celular o voltar do Android (ou o gesto de voltar do iPhone) fecha a camada de cima
+  // (menu → folha → gaveta) em vez de sair do sistema. Fica UMA entrada a mais no histórico
+  // (sentinela), sem mudar a URL nem o hash: o roteador (js/nav.js, replaceState + hashchange) não muda.
+  // Fechou pelo ✕ / Esc / salvar: a sentinela é consumida com history.back() e o popstate que vem
+  // dele é ignorado. Tudo depois de um setTimeout 0, porque o roteador troca a entrada atual
+  // (replaceState) só no fim do showPage. No computador o histórico não é tocado.
+  const VOLTA_ID = 'ft-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
+  const volta = { noTopo: false, voltando: false, timer: null, desiste: null, ligado: false };
+  function historico() {
+    try { const h = window.history; return h && typeof h.pushState === 'function' && typeof h.back === 'function' ? h : null; } catch (_) { return null; }
+  }
+  const sentinelaNoTopo = () => { try { const s = window.history.state; return !!(s && s.ftCamada === VOLTA_ID); } catch (_) { return false; } };
+  const camadaAberta = () => !!(N && app.fase === 'pronto' && (ui.menu || ui.folha || ui.gaveta) && algumaVisivel());
+  function agendarVoltar() {
+    if (volta.timer || (!volta.noTopo && !mobile()) || !historico()) return;
+    volta.timer = setTimeout(acertarVoltar, 0);
+  }
+  function acertarVoltar() {
+    volta.timer = null;
+    const h = historico();
+    if (!h || volta.voltando) return;               // o back() anterior ainda não voltou: acerta quando voltar
+    const nosso = sentinelaNoTopo();
+    if (mobile() && camadaAberta()) {
+      if (!nosso) { try { h.pushState({ ftCamada: VOLTA_ID }, ''); } catch (_) { return; } ligarVoltar(); }
+      volta.noTopo = true;
+      return;
+    }
+    if (nosso && volta.noTopo) {                    // fechou tudo sem o voltar: tira a sentinela
+      volta.noTopo = false; volta.voltando = true;
+      clearTimeout(volta.desiste); volta.desiste = setTimeout(() => { volta.voltando = false; }, 1500);
+      try { h.back(); } catch (_) { volta.voltando = false; }
+      return;
+    }
+    volta.noTopo = false;                           // o roteador trocou a entrada (outra tela): nada a tirar
+  }
+  function ligarVoltar() {
+    if (volta.ligado) return;
+    volta.ligado = true;
+    window.addEventListener('popstate', aoVoltar);
+  }
+  function aoVoltar() {
+    if (volta.voltando) { volta.voltando = false; clearTimeout(volta.desiste); agendarVoltar(); return; }
+    if (!volta.noTopo) return;                      // não era a sentinela (outra página / o roteador)
+    volta.noTopo = false;
+    if (camadaAberta()) {
+      // a ficha com alteração pergunta "Sair sem salvar?" e a folha com algo digitado "Descartar?":
+      // se a pessoa desistir, a camada fica e a sentinela volta (render → agendarVoltar)
+      if (ui.menu) ui.menu = null;
+      else if (ui.folha) fecharFolha();
+      else if (ui.gaveta) fecharGaveta();
+      render();
+    }
+    agendarVoltar();
   }
 
   // ---------------------------------------------------------------- peças
@@ -312,7 +427,30 @@
   const lista = (cab, linhas, vazio) => `<div class="ft-lista"><div class="ft-cab">${cab.map(c => `<span>${c}</span>`).join('')}</div>${linhas || `<div class="ft-nada">${vazio || 'Nada aqui.'}</div>`}</div>`;
   const chips = (itens, atual, acao) => `<div class="ft-chips">${itens.filter(Boolean).map(([v, t]) => `<button type="button" class="ft-chip ${atual === v ? 'on' : ''}" data-ft-a="${acao}" data-ft-v="${esc(v)}">${t}</button>`).join('')}</div>`;
   const campo = (rot, input, dica) => `<label class="ft-campo"><span>${rot}</span>${input}${dica ? `<small>${dica}</small>` : ''}</label>`;
+  // Data do recebimento (entrada que vai ao caixa): abre com hoje; só do início da semana da prestação até hoje
+  // (o núcleo confere de novo). c.data vazio = hoje.
+  function campoData(c, rot = 'Data') {
+    if (c.data === undefined) c.data = hoje();
+    return campo(rot, `<input type="date" class="ft-in ft-data" data-ft-f="data" data-ft-k="f-data" value="${ehDia(c.data) ? esc(c.data) : ''}" min="${esc(st.semana.ini)}" max="${esc(hoje())}">`, `de ${diaBR(st.semana.ini)} até hoje`);
+  }
+  const temDataRec = () => !!N && typeof N.dataRecebimento === 'function';   // núcleo antigo no cache: não lança sem a data
+  // núcleo antigo no cache (ou só o fut-app.js subiu): sem as funções novas, a tela fica como antes e não quebra
+  const temCorrPdf = () => !!N && ['loginPdf', 'correcoesPdf', 'corrigirLoginPdf', 'voltarLoginLido', 'simularCorrecaoPdf'].every(f => typeof N[f] === 'function');
+  const temCorrVale = () => !!N && typeof N.contaCorrecaoVale === 'function' && typeof N.corrigirValorVale === 'function';
+  // Data pela metade no computador (ex.: apagou só o dia): o navegador dá value '' com validity.badInput.
+  // Isso não é "campo vazio = hoje": fica uma marca que o núcleo recusa ("Data do recebimento inválida").
+  const valorData = el => (el && el.validity && el.validity.badInput ? 'incompleta' : String((el && el.value) || ''));
+  // Na hora de lançar vale o que está no campo agora (apagar o resto da data não manda outro 'input')
+  function lerDataFolha(c) {
+    const el = C && C.camada && C.camada.querySelector ? C.camada.querySelector('[data-ft-k="f-data"]') : null;
+    if (el && el.dataset && el.dataset.ftF === 'data') c.data = valorData(el);
+  }
   const inVal = (k, valor, extra = '') => `<input type="text" inputmode="decimal" class="ft-in num" data-ft-k="${esc(k)}" value="${valor === '' || valor === undefined ? '' : num(valor)}" ${extra}>`;
+  // Sinal da Semana passada: o teclado de números do iPhone não tem o "−". O sinal fica no próprio texto
+  // ("-150,00") e vai pelo mesmo N.setCampo de sempre; os chips / o ± só trocam o sinal do texto.
+  const temMenos = t => /^\s*[-−]/.test(String(t ?? ''));
+  const comSinal = (t, neg) => { const s = String(t ?? '').trim().replace(/^[-−+]\s*/, ''); return neg ? '-' + s : s; };
+  const chipsSinal = t => [['+', 'Gerente deve'], ['-', 'A favor do gerente']].map(([v, r]) => `<button type="button" class="ft-chip ${(v === '-') === temMenos(t) ? 'on' : ''}" data-ft-a="sinal-ajuste" data-ft-v="${v}">${r}</button>`).join('');
   function gavetaHtml({ titulo, sub, nav, topo, corpo, principal, menu, largura }) {
     return `<div class="ft-fundo" data-ft-a="fechar-gaveta"></div>
       <aside class="ft-gaveta ${largura || ''}" role="dialog" aria-label="${esc(titulo)}">
@@ -323,8 +461,9 @@
         <footer class="ft-gaveta-rod">${principal || ''}${menu || ''}</footer>
       </aside>`;
   }
+  // o fundo escuro tem ação própria: no celular tocar nele (para baixar o teclado) não fecha a folha
   function folhaHtml({ titulo, corpo, principal, largura }) {
-    return `<div class="ft-fundo ft-fundo-folha" data-ft-a="fechar-folha"></div>
+    return `<div class="ft-fundo ft-fundo-folha" data-ft-a="fundo-folha"></div>
       <div class="ft-folha ${largura || ''}" role="dialog" aria-label="${esc(titulo)}"><div class="ft-folha-cab"><span>${esc(titulo)}</span><button type="button" class="ft-x" data-ft-a="fechar-folha" aria-label="fechar">✕</button></div>
       <div class="ft-folha-corpo">${corpo}</div>${principal ? `<div class="ft-folha-rod">${principal}</div>` : ''}</div>`;
   }
@@ -393,12 +532,15 @@
   }
   function cabSemana(calc) {
     const bt = botaoTopo(calc), pode = podeEditar();
+    const nRv = pode && !st.fechada && st.pdf ? paraReceberVarios(calc).length : 0;
     return `<div class="ft-topo">
       <div class="ft-semana"><b>${N.rotuloSemana()}</b>
         <span class="ft-selo ${st.fechada ? 's-fechada' : 's-aberta'}">${st.fechada ? 'FECHADA' : 'ABERTA'}</span></div>
       <div class="ft-topo-acoes">${bt ? botao(bt[0], bt[1], bt[2], 'primary ft-principal') : ''}${menuPontos('semana', [
         st.pdf && !st.fechada && pode && ['Trocar PDF', 'importar'],
         pode && !st.fechada && !N.semanaTemDinheiro() && ['Mudar as datas da semana', 'folha', { v: 'datas' }],
+        pode && !st.fechada && ['Importar despesas (planilha)', 'folha', { v: 'despesas-planilha' }],
+        nRv && ['Receber vários', 'folha', { v: 'receberVarios' }],
         pode && ['Atualizar aprovações', 'sincronizar'],
         ['Recarregar os dados', 'recarregar'],
       ])}</div>
@@ -463,6 +605,8 @@
     if (fa.length) out.push(`<button type="button" class="ft-faixa erro" data-ft-a="ir-pagamentos">✗ ${fa.length === 1 ? '1 pagamento não foi' : `${fa.length} pagamentos não foram`} para o Financeiro. <span class="ft-link">tentar de novo ›</span></button>`);
     return out.join('');
   }
+  // Lista da tela (a busca atualiza só ela: o campo de busca não é recriado a cada letra)
+  const listaSemana = calc => lista(['Gerente', 'Resultado', 'Situação', ''], cobsFiltradas(calc).map(c => linhaCob(calc, c)).join(''));
   function telaSemana(calc) {
     const pode = podeEditar(), bt = botaoTopo(calc);
     if (!st.pdf) {
@@ -470,27 +614,27 @@
       return cabSemana(calc) + faixasDinheiro() + `<div class="card ft-vazio">
         <button type="button" class="ft-drop" data-ft-a="importar" ${ui.lendoPdf ? 'disabled' : ''}><span class="ft-drop-ico">⬆</span>
           ${ui.lendoPdf ? '<b>Lendo o PDF…</b><span class="muted">Isso leva alguns segundos.</span>'
-          : `<b>Arraste aqui o PDF do site</b><span class="muted">"Fechamento de Caixa" da semana, baixado do site. O sistema lê cada gerente e monta as prestações.</span>
+          : `<b>${mobile() ? 'Toque para escolher o PDF do site' : 'Arraste aqui o PDF do site'}</b><span class="muted">"Fechamento de Caixa" da semana, baixado do site. O sistema lê cada gerente e monta as prestações.</span>
           <span class="btn primary ft-falso">Importar PDF do site</span>`}</button></div>`;
     }
     const rec = calc.cobs.filter(c => c.total > 0), pag = calc.cobs.filter(c => c.total < 0);
     const soma = (arr, f) => arr.reduce((t, c) => t + f(c), 0);
     const recTot = soma(rec, c => c.total), recFalta = soma(rec, c => c.baixa.status === 'pago' ? 0 : Math.max(0, c.baixa.resta));
     const pagTot = soma(pag, c => -c.total), pagFalta = soma(pag, c => c.baixa.status === 'pago' ? 0 : Math.max(0, -c.baixa.resta));
-    const i = st.pdfInfo, nConf = qtdConferir();
+    const i = st.pdfInfo, nConf = qtdConferir(), confPdf = conferirPdf();
     const conta = f => calc.cobs.filter(c => PASSA[f](situacao(calc, c), calc, c)).length;
     const nAviso = calc.cobs.filter(c => temAviso(calc, c)).length;
-    const itens = cobsFiltradas(calc);
     const acertadas = calc.cobs.every(c => ['pago', 'zerado'].includes(situacao(calc, c)));
     const semEnvio = calc.cobs.filter(c => naoEnviada(calc, c)).length, comValor = calc.cobs.filter(c => c.total !== 0).length;
-    return cabSemana(calc) + `
+    return cabSemana(calc) + (ui.gaveta ? '' : faixaEnviada()) + `
       <div class="ft-resumo">
         <span>A receber <b>${num(recTot)}</b> · falta <b class="${recFalta ? 'pos' : ''}">${num(recFalta)}</b></span>
         <span>A pagar <b>${num(pagTot)}</b> · falta <b class="${pagFalta ? 'neg' : ''}">${num(pagFalta)}</b></span>
       </div>
-      <button type="button" class="ft-faixa ${i.confere ? 'ok' : (pdfConferido() ? 'ambar' : 'erro')}" data-ft-a="folha" data-ft-v="pdf">
-        ${i.confere ? `✓ PDF confere: ${brl(i.somaAtribuida)} = total do site` : `✗ PDF não fecha com as prestações: diferença de ${brl(i.diferenca)}${pdfConferido() ? ' (conferido)' : ''}`}
+      <button type="button" class="ft-faixa ${i.confere && (!confPdf.length || pdfConferido()) ? 'ok' : (pdfConferido() || i.confere ? 'ambar' : 'erro')}" data-ft-a="folha" data-ft-v="pdf">
+        ${i.confere ? `✓ PDF confere: ${brl(i.somaAtribuida)} = total do site` : `✗ PDF não fecha com as prestações: diferença de ${brl(i.diferenca)}${pdfConferido() ? ' (conferido)' : ''}`}${confPdf.length ? (pdfConferido() ? (i.confere ? ' (conferido)' : '') : ` · ⚠ ${confPdf.map(x => x.tipo === 'repetido' ? 'igual ao da semana passada' : 'gerado antes do fim da semana').join(' e ')}`) : ''}
         <span class="ft-link">ver leitura</span></button>
+      ${!temCorrPdf() && st.pdfCorrecoes && Object.keys(st.pdfCorrecoes).length ? `<div class="ft-alerta">⚠ Esta página não mostra a correção feita à mão no PDF (os valores podem estar diferentes). ${MSG_ATUALIZAR}</div>` : ''}
       ${i.novos.length && !st.fechada && pode ? `<button type="button" class="ft-faixa ambar" data-ft-a="folha" data-ft-v="novos">⚠ ${i.novos.length === 1 ? 'Vendedor novo' : `${i.novos.length} vendedores novos`} no PDF sem cadastro (${esc(i.novos.map(b => b.bloco).join(', '))}). Confirme se é para cadastrar <span class="ft-link">resolver ›</span></button>` : ''}
       ${nConf ? `<button type="button" class="ft-faixa ambar" data-ft-a="folha" data-ft-v="pdf">⚠ ${nConf} ${nConf === 1 ? 'coisa' : 'coisas'} para conferir <span class="ft-link">›</span></button>` : ''}
       ${faixasDinheiro()}
@@ -501,13 +645,35 @@
       <div class="card ft-card-lista">
         <div class="ft-filtros">${chips([['todas', `Todas ${calc.cobs.length}`], ['enviar', `A enviar ${conta('enviar')}`], ['aberto', `Em aberto ${conta('aberto')}`], ['pagos', `Pagos ${conta('pagos')}`], nAviso && ['conferir', `⚠ ${nAviso}`]], ui.filtro, 'filtro')}
           <input type="search" class="ft-in ft-busca" placeholder="buscar gerente" data-ft-c="busca" data-ft-k="busca" value="${esc(ui.busca)}"></div>
-        ${lista(['Gerente', 'Resultado', 'Situação', ''], itens.map(c => linhaCob(calc, c)).join(''))}
+        <div data-ft-lista>${listaSemana(calc)}</div>
       </div>
       <div class="ft-barra">${bt ? botao(bt[0], bt[1], bt[2], 'primary') : ''}</div>`;
   }
 
   // ---------------------------------------------------------------- gaveta da cobrança
+  const faixaEnviada = () => (ui.enviada ? `<div class="ft-faixa ok ft-enviada" role="status"><span>${esc(ui.enviada.msg)}</span><button type="button" class="ft-link" data-ft-a="desfazer-envio">desfazer</button></div>` : '');
+  // a faixa sai da tela já no toque seguinte (mesmo quando a ação não redesenha): um "desfazer" velho não fica à mostra
+  function tirarFaixaEnviada() { try { document.querySelectorAll('.ft-enviada').forEach(n => { if (n.parentNode) n.parentNode.removeChild(n); }); } catch (_) { /* sem DOM */ } }
   const lin = (t, v, cls = '') => `<div class="ft-lin ${cls}"><span>${t}</span><b>${v}</b></div>`;
+  // ---- login lido do PDF: ✎ abre a folha "Corrigir login"; corrigido mostra o valor lido e "voltar ao lido"
+  const vendaLiq = (p, q) => `venda ${num(p)} · líquido ${num(q)}`;
+  const MARCA_CORRIGIDO = '<span class="ft-marca m-ambar">corrigido à mão</span>';
+  const lapisLogin = x => `<button type="button" class="ft-link ft-lapis" data-ft-a="folha" data-ft-v="corrigirLogin" ${at({ id: x.bloco, x: x.login })} aria-label="corrigir o login ${esc(x.login || '(sem nome)')}">✎</button>`;
+  const lidoLogin = (x, edita) => `<div class="ft-lin menor ft-lido"><small>lido do PDF: ${vendaLiq(x.lido.producao, x.lido.liquido)}</small>${edita ? `<button type="button" class="ft-link ft-volta-lido" data-ft-a="voltar-lido" ${at({ id: x.bloco, v: x.login })}>voltar ao lido</button>` : ''}</div>`;
+  // logins do gerente na "ver conta detalhada": os com movimento (e os corrigidos); quem edita vê também os zerados
+  function loginsConta(g, bloq) {
+    const edita = !bloq;
+    const linha = l => {
+      const x = temCorrPdf() ? N.loginPdf(l.bloco, l.login) : null, cor = !!(x && x.corrigido);
+      const lapis = edita && x && !x.repetido ? lapisLogin(x) : '';
+      const valor = `<b><small>${num(l.liquido)}</small></b>`;
+      return `<div class="ft-lin menor"><span><small>login ${esc(l.login)}${cor ? ` · venda ${num(l.producao)}` : ''}</small>${cor ? ' ' + MARCA_CORRIGIDO : ''}</span>${lapis ? `<span class="ft-lin-acoes">${valor}${lapis}</span>` : valor}</div>${cor ? lidoLogin(x, edita) : ''}`;
+    };
+    const ls = N.loginsDoGerente(g);
+    const mostra = ls.filter(l => l.liquido || l.producao || (temCorrPdf() && (N.loginPdf(l.bloco, l.login) || {}).corrigido));
+    const zerados = edita ? ls.filter(l => !mostra.includes(l)) : [];
+    return mostra.map(linha).join('') + (zerados.length ? `<button type="button" class="ft-link ft-ver-zerados" data-ft-a="ver-zerados">${ui.verZerados ? '▾' : '▸'} ${zerados.length === 1 ? '1 login' : zerados.length + ' logins'} com 0,00 no PDF</button>${ui.verZerados ? zerados.map(linha).join('') : ''}` : '');
+  }
   function principalCob(calc, cob, aba, sit) {
     const fech = !!st.fechada, pode = podeEditar();
     const prox = botao('Próximo ›', 'nav', { v: 1 }, 'primary ft-grande');
@@ -529,7 +695,7 @@
     const dest = destinoImg(cob, aba), nDest = imgs.filter(k => destinoImg(cob, k) === dest).length;
     const fech = !!st.fechada, bloq = fech || !podeEditar();
     const nav = `<div class="ft-nav"><button type="button" data-ft-a="nav" data-ft-v="-1" ${pos <= 0 ? 'disabled' : ''} aria-label="anterior">‹</button><span>${pos + 1} de ${todas.length}</span><button type="button" data-ft-a="nav" data-ft-v="1" ${pos >= todas.length - 1 ? 'disabled' : ''} aria-label="próxima">›</button></div>`;
-    const topo = `<div class="ft-gaveta-total">${valorTexto(cob.total, true)}${selo(sit)}</div>
+    const topo = `${faixaEnviada()}<div class="ft-gaveta-total">${valorTexto(cob.total, true)}${selo(sit)}</div>
       ${imgs.length > 1 ? `<div class="ft-abas">${imgs.map(k => `<button type="button" class="${k === aba ? 'on' : ''}" data-ft-a="aba" data-ft-v="${esc(k)}">${envioImg(calc, k) === 'ok' ? '✓ ' : ''}${rotuloImg(cob, k)}</button>`).join('')}</div>
         <div class="ft-para">Esta imagem vai para <b>${esc((N.gerente(dest) || {}).nome || dest)}</b>${nDest > 1 ? ` (${imgs.filter(k => destinoImg(cob, k) === dest).indexOf(aba) + 1} de ${nDest} imagens para ele)` : ''}</div>` : ''}`;
     if (ehRedeImg) return gavetaRedeImg(calc, cob, aba, nav, topo, sit);
@@ -546,7 +712,7 @@
       ${ui.verConta ? `<div class="ft-detalhe">${r.resultados.map(x => lin(`Site ${esc(x.nome)} · produção ${num(x.producao)}`, num(x.valor))).join('')}
         ${r.deducoes.map(d => lin(esc(d.nome) + (d.base !== undefined ? ` <small>base ${num(d.base)}</small>` : '') + (d.soEmpresa ? ' <small>(só empresa)</small>' : ''), '−' + num(d.valor), 'menor')).join('')}
         ${r.acrescimos.map(x => lin(esc(x.nome), num(x.valor), 'menor')).join('')}
-        ${N.loginsDoGerente(g).filter(l => l.liquido || l.producao).map(l => lin(`<small>login ${esc(l.login)}</small>`, `<small>${num(l.liquido)}</small>`, 'menor')).join('')}</div>` : ''}
+        ${loginsConta(g, bloq)}</div>` : ''}
     </div>`;
     // rede
     if (cob.tipo === 'rede') {
@@ -576,7 +742,7 @@
     const e = envioImg(calc, key);
     return `<div class="ft-bloco ft-img-bloco"><button type="button" class="ft-mini" data-ft-a="folha" data-ft-v="imagem" data-ft-id="${esc(key)}" title="ampliar"><canvas data-ft-img="${esc(key)}"></canvas></button>
       <div><div class="ft-bloco-tit">Imagem ${e === 'ok' ? '<span class="ft-selo s-pago">ENVIADA</span>' : e === 'mudou' ? '<span class="ft-marca m-ambar">mudou depois de enviar</span>' : ''}</div>
-        <small class="muted">Clique para ampliar.</small>
+        <small class="muted">${mobile() ? 'Toque para ampliar.' : 'Clique para ampliar.'}</small>
         ${(st.baixas[cob.id] || []).length ? `<div class="ft-bloco-tit" style="margin-top:12px">Recebido / pago</div>${listaBaixas(cob)}` : ''}
       </div></div>`;
   }
@@ -584,14 +750,25 @@
   function blocoFinanceiro(cob) {
     const itens = st.pendentes[cob.id] || [];
     if (!itens.length) return '';
+    const aguardando = itens.some(p => p.status === 'pendente' && p.codigo && !p.erro && !p.aprovadoAguardando);
     return `<div class="ft-bloco"><div class="ft-bloco-tit">Pagamentos no Financeiro</div>${itens.map(p => linhaPendente(cob.id, p)).join('')}
-      <small class="muted">Só conta como pago depois que o Financeiro aprovar.</small></div>`;
+      <small class="muted">Só conta como pago depois que o Financeiro aprovar.</small>${aguardando ? botaoFinanceiro('ft-ir-fin') : ''}</div>`;
   }
+  // Motivo do erro embaixo do selo (no celular não há o "passar o mouse" do title; no computador fica só o title)
+  const motivoErro = t => (t ? `<small class="ft-motivo">${esc(t)}</small>` : '');
+  // pagamentos avulsos pagos na semana passada que ainda não foram lançados nesta (mesma descrição e valor)
+  function avulsosParaRepetir() {
+    return (st.avulsosAnteriores || []).map((a, i) => ({ a, i }))
+      .filter(({ a }) => a && a.descricao && a.valor > 0 && !st.avulsos.some(x => x.tipo === 'saida' && x.descricao === a.descricao && x.valor === a.valor));
+  }
+  // "Aprovar no Financeiro ›": abre a página do Financeiro (as Pendências são a primeira coisa dela).
+  // Ao voltar, a Prestação confere as aprovações sozinha (abrir → sincronizar).
+  const botaoFinanceiro = (cls = '') => (podeFinanceiro() ? botao('Aprovar no Financeiro ›', 'ir-financeiro', null, `btn-sm ${cls}`) : '');
   function chipPagamento(item, pago) {
     // pago: 'pendente' | 'recusado' (cobrança: item.status; avulso: a.pago)
     if (item.aprovadoAguardando) return '<span class="ft-chip-din ok">Aprovado · entra na próxima semana</span>';
     if (pago === 'recusado') return '<span class="ft-chip-din recusado">Recusado no Financeiro</span>';
-    if (!item.codigo || item.erro) return `<span class="ft-chip-din erro" title="${esc(item.erro || '')}">Não foi para o Financeiro</span>`;
+    if (!item.codigo || item.erro) return `<span class="ft-chip-din erro" title="${esc(item.erro || '')}">Não foi para o Financeiro</span>${motivoErro(item.erro)}`;
     return '<span class="ft-chip-din aguarda">Aguardando aprovação</span>';
   }
   // Cancelar / Reenviar / tentar de novo de um pagamento de cobrança que está no Financeiro
@@ -601,6 +778,8 @@
     let acoes = '';
     if (p.status === 'recusado') acoes = bt('reenviar-pend', 'reenviar');
     else if (!p.codigo || p.erro) acoes = bt('reenviar-pend', 'tentar de novo');
+    // corrigir = o mesmo "cancelar" e, se der certo, a folha Pagar já preenchida (semana aberta)
+    if (!st.fechada) acoes += bt('corrigir-pend', 'corrigir');
     return acoes + bt('cancelar-pend', 'cancelar');
   }
   function linhaPendente(cobId, p) {
@@ -610,7 +789,7 @@
     if (obj.estorno) return chipEstorno(obj);
     if (obj.codigo && emVoo.has(obj.codigo)) return '<span class="ft-chip-din cinza">lançando no caixa…</span>';
     if (obj.caixa === 'ok') return '<span class="ft-chip-din ok">no caixa</span>';
-    if (obj.caixa === 'erro') return `<span class="ft-chip-din erro" title="${esc(obj.caixaErro || '')}">não foi para o caixa</span>`;
+    if (obj.caixa === 'erro') return `<span class="ft-chip-din erro" title="${esc(obj.caixaErro || '')}">não foi para o caixa</span>${motivoErro(obj.caixaErro)}`;
     if (obj.caixa === 'pendente') return '<span class="ft-chip-din cinza">caixa não confirmado</span>';
     return '';
   }
@@ -618,7 +797,7 @@
   function chipEstorno(obj) {
     const e = obj.estorno || {};
     if (e.codigo && emVoo.has(e.codigo)) return '<span class="ft-chip-din cinza">desfazendo no caixa…</span>';
-    return `<span class="ft-chip-din erro" title="${esc(e.erro || '')}">estorno não terminou</span>`;
+    return `<span class="ft-chip-din erro" title="${esc(e.erro || '')}">estorno não terminou</span>${motivoErro(e.erro)}`;
   }
   function listaBaixas(cob) {
     const pode = podeEditar(), bloq = !!st.fechada || !pode;
@@ -634,17 +813,22 @@
         if (pode && b.caixa && b.caixa !== 'ok') extra += `<button type="button" class="ft-link" data-ft-a="caixa-de-novo" data-ft-id="${esc(cob.id)}" data-ft-v="${esc(b.id)}">tentar de novo</button>`;
         if (!bloq) extra += `<button type="button" class="ft-link" data-ft-a="rm-baixa" data-ft-id="${esc(cob.id)}" data-ft-v="${esc(b.id)}">desfazer</button>`;
       } else if (!bloq) extra = `<button type="button" class="ft-link" data-ft-a="rm-baixa" data-ft-id="${esc(cob.id)}" data-ft-v="${esc(b.id)}">desfazer</button>`;
-      return `<div class="ft-dinheiro"><span>${b.sentido === 'saida' ? 'pago ao gerente' : 'recebido'} · ${b.tipo === 'adiantamento' ? 'já contado no caixa antes' : esc(b.conta || '—')}</span><b>${num(b.valor)}</b>${extra}</div>`;
+      // recebido em outro dia (data escolhida na folha): mostra só essa data ("recebido 19/12 · PIX Laerte")
+      const quando = dataCurta(b.criadoEm), rec = b.sentido === 'entrada' && b.tipo === 'pagamento' ? dataRecDiferente(b) : '';
+      return `<div class="ft-dinheiro"><span>${b.sentido === 'saida' ? 'pago ao gerente' : 'recebido'}${rec ? ` ${rec}` : quando ? ` · lançado ${quando}` : ''} · ${b.tipo === 'adiantamento' ? 'já contado no caixa antes' : esc(b.conta || '—')}</span><b>${num(b.valor)}</b>${extra}</div>`;
     }).join('');
   }
   function menuGaveta(calc, cob, key, g) {
     const fech = !!st.fechada, pode = podeEditar(), edita = pode && !fech;
     const dest = destinoImg(cob, key), faltam = imagensDe(cob).filter(k => destinoImg(cob, k) === dest && envioImg(calc, k) !== 'ok');
     const ac = acerto(cob);
+    const sit = situacao(calc, cob);
     return menuPontos('gav', [
       edita && faltam.length > 1 && [`Marcar as ${faltam.length} imagens do ${nomeCurto(dest)} como enviadas`, 'ja-mandei', { id: cob.id, v: dest }],
+      !fech && recebe(cob) && cob.baixa.resta > 0 && (sit === 'aberto' || sit === 'parcial') && ['Lembrar no WhatsApp', 'lembrar', { id: cob.id }],
+      podeCompartilharImg() && ['Compartilhar imagem', 'compartilhar-img', { id: key }],
       ['Baixar imagem', 'baixar-img', { id: key }],
-      ['Copiar mensagem', 'copiar-msg'],
+      ['Copiar mensagem', 'copiar-msg', { v: dest }],
       ['Copiar imagem de novo', 'copiar-img', { id: key }],
       edita && st.enviadas[key] && ['Marcar como não enviada', 'nao-enviada', { id: key }],
       edita && envioImg(calc, key) !== 'ok' && ['Marcar como enviada', 'sim-enviada', { id: key }],
@@ -668,7 +852,7 @@
     }
     const ultimaDoDest = doDest.length === 1;
     if (ui.etapa[key] === assinatura(calc, key)) {
-      return ultimaDoDest ? botao(`2. Copiar mensagem${nome}`, 'copiar-msg-avancar', { id: key }, 'primary ft-grande')
+      return ultimaDoDest ? botao(`2. Copiar mensagem${nome}`, 'copiar-msg-avancar', { id: key, v: dest }, 'primary ft-grande')
         : botao(`Colei · próxima imagem do ${nomeCurto(dest)} ›`, 'img-colada', { id: key }, 'primary ft-grande');
     }
     return botao(`1. Copiar imagem${imgs.length > 1 ? ` · ${rotuloImg(cob, key)}` : ''}`, 'copiar-img-passo', { id: key }, 'primary ft-grande');
@@ -690,21 +874,41 @@
     const l = N.lanc(g.id), linhas = [];
     const auto = N.semanaPassadaAuto(g), sp = N.semanaPassadaDe(g), editado = l.semanaPassada !== undefined;
     if (ui.spEdit === g.id && !bloq) {
-      linhas.push(`<div class="ft-aj"><span>Semana passada</span><span class="ft-aj-acao">${inVal('sp-' + g.id, sp, `data-ft-c="sp" data-ft-id="${esc(g.id)}"`)}<button type="button" class="ft-link" data-ft-a="sp-auto" data-ft-id="${esc(g.id)}">voltar ao automático (${num(auto)})</button></span></div>`);
+      const mob = mobile();   // ± só no celular (o teclado de números do iPhone não tem o "−")
+      linhas.push(`<div class="ft-aj"><span>Semana passada${mob ? ' <small>negativo = a favor do gerente</small>' : ''}</span><span class="ft-aj-acao">${inVal('sp-' + g.id, sp, `data-ft-c="sp" data-ft-id="${esc(g.id)}"`)}${mob ? `<button type="button" class="ft-chip ft-sinal-bt" data-ft-a="sp-sinal" data-ft-id="${esc(g.id)}" aria-label="trocar o sinal: gerente deve / a favor do gerente">±</button>` : ''}<button type="button" class="ft-link" data-ft-a="sp-auto" data-ft-id="${esc(g.id)}">voltar ao automático (${num(auto)})</button></span></div>`);
     } else if (sp || editado) {
       linhas.push(`<div class="ft-aj"><span>Semana passada · ${editado ? '<b>editado</b>' : 'automático'}</span><span class="ft-aj-acao"><b class="${sp < 0 ? 'neg' : ''}">${num(sp)}</b>${bloq ? '' : `<button type="button" class="ft-link" data-ft-a="sp-editar" data-ft-id="${esc(g.id)}" aria-label="editar">✎</button>`}</span></div>`);
     }
-    if (l.adiantamento) linhas.push(`<div class="ft-aj"><span>Adiantamento <small>(a empresa mandou)</small></span><span class="ft-aj-acao"><b>${num(l.adiantamento)}</b>${bloq ? '' : `<button type="button" class="ft-link" data-ft-a="rm-campo" data-ft-id="${esc(g.id)}" data-ft-v="adiantamento">remover</button>`}</span></div>`);
-    if (l.credito) linhas.push(`<div class="ft-aj"><span>Crédito <small>(o gerente depositou antes)</small></span><span class="ft-aj-acao"><b class="neg">−${num(l.credito)}</b>${bloq ? '' : `<button type="button" class="ft-link" data-ft-a="rm-campo" data-ft-id="${esc(g.id)}" data-ft-v="credito">remover</button>`}</span></div>`);
-    const off = l.despesasOff || {};
-    for (const d of window.FutebolMotor.despesasDaSemana(g, st.semana).filter(d => d.valor)) {
-      const fora = !!off[d.nome];
-      linhas.push(`<label class="ft-aj ${fora ? 'riscado' : ''}"><span><input type="checkbox" ${fora ? '' : 'checked'} ${bloq ? 'disabled' : ''} data-ft-c="desp" data-ft-id="${esc(g.id)}" data-ft-v="${esc(d.nome)}" data-ft-k="desp-${esc(g.id)}-${esc(d.nome)}"> ${esc(d.nome)} <small>${fora ? 'não cobrar nesta semana' : 'fixa'}</small></span><b>${num(d.valor)}</b></label>`);
+    // adiantamento / crédito: ✎ abre um campo com o total (como a Semana passada); 0 = remover
+    const rmCampo = campo => `<button type="button" class="ft-link" data-ft-a="rm-campo" data-ft-id="${esc(g.id)}" data-ft-v="${campo}">remover</button>`;
+    const editaCampo = campo => !bloq && ui.ajEdit && ui.ajEdit.gid === g.id && ui.ajEdit.campo === campo;
+    const lapis = (a, v, rot) => `<button type="button" class="ft-link" data-ft-a="${a}" data-ft-id="${esc(g.id)}" data-ft-v="${esc(v)}" aria-label="${rot}">✎</button>`;
+    for (const [campo, rot, neg] of [['adiantamento', 'Adiantamento <small>(a empresa mandou)</small>', false], ['credito', 'Crédito <small>(o gerente depositou antes)</small>', true]]) {
+      if (editaCampo(campo)) linhas.push(`<div class="ft-aj"><span>${rot}</span><span class="ft-aj-acao">${inVal(`aj-${campo}-${g.id}`, l[campo] || 0, `data-ft-c="ajcampo" data-ft-id="${esc(g.id)}" data-ft-v="${campo}"`)}${rmCampo(campo)}</span></div>`);
+      else if (l[campo]) linhas.push(`<div class="ft-aj"><span>${rot}</span><span class="ft-aj-acao"><b${neg ? ' class="neg"' : ''}>${neg ? '−' : ''}${num(l[campo])}</b>${bloq ? '' : lapis('aj-editar', campo, 'corrigir o valor') + rmCampo(campo)}</span></div>`);
     }
-    for (const a of (l.avulsas || [])) linhas.push(`<div class="ft-aj"><span>${esc(a.nome)} <small>avulsa${a.abateBase ? ' · desconta da base' : ''}</small></span><span class="ft-aj-acao"><b>${num(a.valor)}</b>${bloq ? '' : `<button type="button" class="ft-link" data-ft-a="rm-avulsa" data-ft-id="${esc(g.id)}" data-ft-v="${esc(a.id)}">remover</button>`}</span></div>`);
+    const off = l.despesasOff || {}, dv = l.despesasValor || {};
+    for (const d of window.FutebolMotor.despesasDaSemana(g, st.semana).filter(d => d.valor)) {
+      const fora = !!off[d.nome], semana = dv[d.nome] > 0 ? dv[d.nome] : d.valor, editadoD = semana !== d.valor;
+      // valor só desta semana (a semana nova volta ao do cadastro)
+      if (!bloq && !fora && ui.dvEdit && ui.dvEdit.gid === g.id && ui.dvEdit.nome === d.nome) {
+        linhas.push(`<div class="ft-aj"><span>${esc(d.nome)} <small>valor desta semana</small></span><span class="ft-aj-acao">${inVal(`dv-${g.id}-${d.nome}`, semana, `data-ft-c="despvalor" data-ft-id="${esc(g.id)}" data-ft-v="${esc(d.nome)}"`)}<button type="button" class="ft-link" data-ft-a="dv-cadastro" data-ft-id="${esc(g.id)}" data-ft-v="${esc(d.nome)}">voltar ao do cadastro (${num(d.valor)})</button></span></div>`);
+        continue;
+      }
+      const valorD = !bloq && !fora ? `<span class="ft-aj-acao"><b>${num(semana)}</b>${lapis('dv-editar', d.nome, 'valor desta semana')}</span>` : `<b>${num(semana)}</b>`;
+      linhas.push(`<label class="ft-aj ${fora ? 'riscado' : ''}"><span><input type="checkbox" ${fora ? '' : 'checked'} ${bloq ? 'disabled' : ''} data-ft-c="desp" data-ft-id="${esc(g.id)}" data-ft-v="${esc(d.nome)}" data-ft-k="desp-${esc(g.id)}-${esc(d.nome)}"> ${esc(d.nome)} <small>${fora ? 'não cobrar nesta semana' : editadoD ? `fixa · <b>editado</b> (cadastro ${num(d.valor)})` : 'fixa'}</small></span>${valorD}</label>`);
+    }
+    for (const a of (l.avulsas || [])) linhas.push(`<div class="ft-aj"><span>${esc(a.nome)} <small>avulsa${a.abateBase ? ' · desconta da base' : ''}</small></span><span class="ft-aj-acao"><b>${num(a.valor)}</b>${bloq ? '' : `<button type="button" class="ft-link" data-ft-a="folha" data-ft-v="editarDesp" data-ft-id="${esc(g.id)}" data-ft-x="${esc(a.id)}" aria-label="corrigir a despesa">✎</button><button type="button" class="ft-link" data-ft-a="rm-avulsa" data-ft-id="${esc(g.id)}" data-ft-v="${esc(a.id)}">remover</button>`}</span></div>`);
     for (const x of N.valesDaSemana(g.id)) {
+      // parcela do vale: "usar" só PREENCHE o campo; o desconto só entra no "descontar" (ou digitando)
+      const parc = !bloq && x.vale.parcela > 0 ? Math.min(x.vale.parcela, x.saldoAntes) : 0;
+      const at2 = `data-ft-id="${esc(g.id)}" data-ft-v="${esc(x.vale.id)}"`;
+      const pre = !bloq && ui.gaveta && ui.gaveta.valePre ? ui.gaveta.valePre[g.id + '|' + x.vale.id] : undefined;
+      const sug = pre !== undefined
+        ? `<span class="ft-vale-pre"><button type="button" class="btn primary btn-sm" data-ft-a="vale-aplicar" ${at2}>descontar ${num(pre)}</button><small>ainda não descontado</small><button type="button" class="ft-link" data-ft-a="vale-usar-cancelar" ${at2}>cancelar</button></span>`
+        : parc > 0 && parc !== x.aplicado ? `<button type="button" class="ft-chip" data-ft-a="vale-usar" ${at2}>usar ${num(parc)}</button>` : '';
       linhas.push(`<div class="ft-aj vale"><span>Vale ${esc(x.vale.cod)} · falta ${num(x.saldoAntes)}${x.vale.obs ? ` · <small>${esc(x.vale.obs)}</small>` : ''}</span>
-        <span class="ft-aj-acao"><small>descontar nesta semana</small>${inVal('vale-' + x.vale.id, x.aplicado || '', `placeholder="0,00" data-ft-c="vale" data-ft-id="${esc(g.id)}" data-ft-v="${esc(x.vale.id)}" ${bloq ? 'disabled' : ''}`)}</span></div>`);
+        <span class="ft-aj-acao"><small>descontar nesta semana</small>${inVal('vale-' + x.vale.id, pre !== undefined ? pre : (x.aplicado || ''), `placeholder="0,00" data-ft-c="vale" ${at2} ${bloq ? 'disabled' : ''}`)}${sug}</span></div>`);
     }
     return linhas.join('') || '<div class="muted ft-pequeno">Nenhum ajuste nesta semana.</div>';
   }
@@ -746,9 +950,10 @@
       return `<div class="ft-pl-lin clicavel" data-ft-a="abrir-cob" data-ft-id="${esc(l.id)}">
         <span class="c-nome">${esc(MAI(l.nome))}</span><span class="c-val">${rs(l.valor)}</span>
         <span class="c-sit ${CLS_SIT[l.situacao] || ''}">${l.situacao}</span><span class="c-val forte">${rs(l.resta)}</span>
-        <span class="c-val neg">${rs(l.adiantamento)}</span><span class="c-val pos">${rs(l.pago)}</span><span class="c-acao">${acao}</span></div>`;
+        <span class="c-val neg${l.adiantamento ? '' : ' c-zero'}">${rs(l.adiantamento)}</span><span class="c-val pos${l.pago ? '' : ' c-zero'}">${rs(l.pago)}</span><span class="c-acao">${acao}</span></div>`;
     }).join('') || '<div class="ft-nada">Nenhuma prestação a receber nesta semana.</div>';
-    return `<div class="ft-pl rec">${cabPlanilha('RECEBIMENTOS', dataRel())}
+    const nRv = edita ? paraReceberVarios(N.calcular()).length : 0;
+    return `${nRv ? `<div class="ft-mov-cab"><span class="muted ft-pequeno">Vários gerentes pagaram? Marque quem pagou e lance tudo de uma vez.</span>${botao('Receber vários', 'folha', { v: 'receberVarios' }, 'btn-sm')}</div>` : ''}<div class="ft-pl rec">${cabPlanilha('RECEBIMENTOS', dataRel())}
       <div class="ft-pl-cab"><span>SUPERVISOR</span><span>VALOR</span><span>SITUAÇÃO</span><span>RESTA PAGAR</span><span>ADIANTAMENTO</span><span>PAGO</span><span></span></div>
       ${linhas}
       <div class="ft-pl-tot"><span>TOTAL:</span><span class="c-val">${rs(R.total.valor)}</span><span>TOTAL:</span><span class="c-val">${rs(R.total.resta)}</span><span class="c-val neg">${rs(R.total.adiantamento)}</span><span class="c-val pos">${rs(R.total.pago)}</span><span></span></div></div>
@@ -758,12 +963,13 @@
     const pode = podeEditar(), fech = !!st.fechada;
     if (!pode || a.aprovadoAguardando || a.pago === true) return '';
     const m = 'av' + a.id;
-    if (a.pago === false) return fech ? '' : botao('Enviar para aprovação', 'folha', { v: 'pagarAvulso', id: a.id }, 'btn-sm') + menuPontos(m, [['Remover', 'rm-avulso', { id: a.id }]]);
-    if (a.pago === 'recusado') return botao('Reenviar', 'reenviar-avulso', { id: a.id }, 'btn-sm') + menuPontos(m, [['Voltar para em aberto', 'desfazer-pag-avulso', { id: a.id }], !fech && ['Remover', 'rm-avulso', { id: a.id }]]);
+    if (a.pago === false) return fech ? '' : botao('Enviar para aprovação', 'folha', { v: 'pagarAvulso', id: a.id }, 'btn-sm') + menuPontos(m, [['Editar', 'folha', { v: 'editarAvulso', id: a.id }], ['Remover', 'rm-avulso', { id: a.id }]]);
+    // corrigir (semana aberta) = cancelar o envio e, se der certo, abrir a edição
+    if (a.pago === 'recusado') return botao('Reenviar', 'reenviar-avulso', { id: a.id }, 'btn-sm') + menuPontos(m, [!fech && ['Corrigir', 'corrigir-avulso', { id: a.id }], ['Voltar para em aberto', 'desfazer-pag-avulso', { id: a.id }], !fech && ['Remover', 'rm-avulso', { id: a.id }]]);
     // 'pendente'
     const falhou = !a.codigo || a.erro;
     return (falhou ? botao('Tentar de novo', 'reenviar-avulso', { id: a.id }, 'btn-sm') : '')
-      + menuPontos(m, [['Cancelar o envio', 'desfazer-pag-avulso', { id: a.id }], !fech && ['Remover', 'rm-avulso', { id: a.id }]]);
+      + menuPontos(m, [!fech && ['Corrigir', 'corrigir-avulso', { id: a.id }], ['Cancelar o envio', 'desfazer-pag-avulso', { id: a.id }], !fech && ['Remover', 'rm-avulso', { id: a.id }]]);
   }
   function abaPagamentos(calc, P) {
     const fech = !!st.fechada, pode = podeEditar();
@@ -783,7 +989,7 @@
         <span class="c-sit ${CLS_SIT[l.situacao] || ''}">${l.situacao}</span><span class="c-txt${marca ? ' com-pend' : ''}">${pagoPor}${marca ? ' ' + marca : ''}</span><span class="c-acao">${acao}</span></div>`;
     }).join('') || '<div class="ft-nada">Nenhum pagamento nesta semana.</div>';
     const and = N.pagamentosEmAndamento().filter(x => x.status === 'pendente' && !x.aprovadoAguardando);
-    return `${and.length ? `<div class="ft-faixa ambar">${and.length === 1 ? '1 pagamento aguardando' : `${and.length} pagamentos aguardando`} aprovação no Financeiro (${brl(and.reduce((t, x) => t + x.valor, 0))}). ${pode ? botao('Atualizar aprovações', 'sincronizar', null, 'btn-sm') : ''}</div>` : ''}
+    return `${and.length ? `<div class="ft-faixa ambar ft-faixa-acoes">${and.length === 1 ? '1 pagamento aguardando' : `${and.length} pagamentos aguardando`} aprovação no Financeiro (${brl(and.reduce((t, x) => t + x.valor, 0))}). ${pode ? botao('Atualizar aprovações', 'sincronizar', null, 'btn-sm') : ''}${botaoFinanceiro()}</div>` : ''}
       <div class="ft-pl pag">${cabPlanilha('PAGAMENTOS', dataRel())}
       <div class="ft-pl-cab"><span>SUPERVISOR</span><span>VALOR</span><span>SITUAÇÃO</span><span>PAGO POR:</span><span></span></div>
       ${linhas}
@@ -797,9 +1003,11 @@
     const sai = F.saidas.map(x => `<div class="ft-fc-lin"><span class="c-txt">${esc(MAI(x.conta))}</span><span class="c-nome">${esc(MAI(x.nome))}</span><span class="c-val">${rs(x.valor)}</span></div>`).join('') || '<div class="ft-nada">Nenhuma saída paga.</div>';
     const cor = v => v < 0 ? 'neg' : 'pos';
     const avulsas = st.avulsos.filter(a => a.tipo === 'entrada');
+    // entrada recebida em outro dia (data escolhida na folha): mostra a data ("recebido 19/12")
+    const diaAv = a => { const d = dataRecDiferente(a); return d ? ` <small class="muted">recebido ${d}</small>` : ''; };
     const linhaAv = a => a.estorno
-      ? `<span>${esc(a.descricao)} ${num(a.valor)} ${chipEstorno(a)}${pode ? ` <button type="button" class="ft-link" data-ft-a="estorno-avulso-de-novo" data-ft-id="${esc(a.id)}">tentar de novo</button>` : ''}</span>`
-      : `<span>${esc(a.descricao)} ${num(a.valor)} ${chipCaixa(a)}${pode && a.caixa && a.caixa !== 'ok' ? ` <button type="button" class="ft-link" data-ft-a="caixa-avulso-de-novo" data-ft-id="${esc(a.id)}">tentar de novo</button>` : ''}${edita ? ` <button type="button" class="ft-link" data-ft-a="rm-avulso" data-ft-id="${esc(a.id)}">remover</button>` : ''}</span>`;
+      ? `<span>${esc(a.descricao)} ${num(a.valor)}${diaAv(a)} ${chipEstorno(a)}${pode ? ` <button type="button" class="ft-link" data-ft-a="estorno-avulso-de-novo" data-ft-id="${esc(a.id)}">tentar de novo</button>` : ''}</span>`
+      : `<span>${esc(a.descricao)} ${num(a.valor)}${diaAv(a)} ${chipCaixa(a)}${pode && a.caixa && a.caixa !== 'ok' ? ` <button type="button" class="ft-link" data-ft-a="caixa-avulso-de-novo" data-ft-id="${esc(a.id)}">tentar de novo</button>` : ''}${edita && a.caixa ? ` <button type="button" class="ft-link" data-ft-a="corrigir-entrada" data-ft-id="${esc(a.id)}">corrigir</button>` : ''}${edita ? ` <button type="button" class="ft-link" data-ft-a="rm-avulso" data-ft-id="${esc(a.id)}">remover</button>` : ''}</span>`;
     return `<div class="ft-fc">
       <div class="ft-fc-col"><div class="ft-fc-tit">ENTRADAS</div><div class="ft-fc-cab"><span>SUPERVISOR</span><span>VALOR</span><span>RECEBIDO POR:</span></div>${ent}
         <div class="ft-fc-tot pos">${rs(F.totalEntradas, false)}</div>
@@ -836,9 +1044,8 @@
 
   // ================================================================ TELA: VALES
   const corProg = pct => pct < 25 ? 'pr-r' : pct < 75 ? 'pr-a' : 'pr-v';
-  function telaVales(calc) {
-    const pode = podeEditar();
-    const abertos = st.vales.filter(v => !v.quitado), falta = abertos.reduce((t, v) => t + v.saldo, 0);
+  // Lista dos vales (a busca atualiza só ela)
+  function listaVales(calc) {
     const b = ui.valeBusca.trim().toUpperCase();
     const vis = st.vales.filter(v => (ui.valeFiltro === 'abertos' ? !v.quitado : v.quitado) && (!ui.valeGer || v.gerenteId === ui.valeGer)
       && (!b || (v.cod + ' ' + v.obs + ' ' + ((N.gerente(v.gerenteId) || {}).nome || '')).toUpperCase().includes(b)));
@@ -851,12 +1058,17 @@
         <div class="ft-c3"><span class="ft-barra-prog ${corProg(pct)}"><i style="width:${pct}%"></i></span><small>${pct}%</small></div>
         <div class="ft-c4"><small class="muted">${esc(v.obs)}</small></div></div>`;
     }).join('');
+    return lista(['Gerente · vale', 'Falta', 'Pago', 'Como vai pagar'], linhas, ui.valeFiltro === 'abertos' ? 'Nenhum vale em aberto.' : 'Nenhum vale quitado.');
+  }
+  function telaVales(calc) {
+    const pode = podeEditar();
+    const abertos = st.vales.filter(v => !v.quitado), falta = abertos.reduce((t, v) => t + v.saldo, 0);
     return `<div class="ft-topo"><div class="ft-semana"><b>${abertos.length} vale(s) em aberto · faltam ${brl(falta)}</b></div>
         <div class="ft-topo-acoes">${pode ? botao('+ Novo vale', 'folha', { v: 'novoVale' }, 'primary ft-principal') : ''}</div></div>
       <div class="card ft-card-lista"><div class="ft-filtros">${chips([['abertos', `Em aberto ${abertos.length}`], ['quitados', `Quitados ${st.vales.length - abertos.length}`]], ui.valeFiltro, 'vf')}
         <select class="ft-in" data-ft-c="valeGer" data-ft-k="valeGer"><option value="">Todos os gerentes</option>${[...new Set(st.vales.map(v => v.gerenteId))].map(id => `<option value="${esc(id)}" ${ui.valeGer === id ? 'selected' : ''}>${esc((N.gerente(id) || {}).nome || id)}</option>`).join('')}</select>
         <input type="search" class="ft-in ft-busca" placeholder="buscar código / obs" data-ft-c="valeBusca" data-ft-k="valeBusca" value="${esc(ui.valeBusca)}"></div>
-      ${lista(['Gerente · vale', 'Falta', 'Pago', 'Como vai pagar'], linhas, ui.valeFiltro === 'abertos' ? 'Nenhum vale em aberto.' : 'Nenhum vale quitado.')}
+      <div data-ft-lista>${listaVales(calc)}</div>
       <p class="muted ft-pequeno" style="padding:0 14px 12px">O desconto de cada semana se escolhe na prestação do gerente e só baixa do vale quando a semana é fechada.</p></div>
       <div class="ft-barra">${pode ? botao('+ Novo vale', 'folha', { v: 'novoVale' }, 'primary') : ''}</div>`;
   }
@@ -866,11 +1078,13 @@
     const pct = v.valor ? Math.round((1 - v.saldo / v.valor) * 100) : 100;
     const corpo = `<div class="ft-bloco"><div class="ft-lin"><span>Falta</span><b>${brl(v.saldo)}</b></div><div class="ft-lin"><span>Valor do vale</span><b>${brl(v.valor)}</b></div>
         <span class="ft-barra-prog grande ${corProg(pct)}"><i style="width:${pct}%"></i></span><small>${pct}% pago</small>
-        <div class="ft-lin"><span>Como vai pagar</span><b>${esc(v.obs || '—')}</b></div><div class="ft-lin"><span>Período</span><b>${esc(v.periodo || '—')}</b></div></div>
+        <div class="ft-lin"><span>Como vai pagar</span><b>${esc(v.obs || '—')}</b></div>${v.parcela ? `<div class="ft-lin"><span>Parcela por semana</span><b>${brl(v.parcela)}</b></div>` : ''}<div class="ft-lin"><span>Período</span><b>${esc(v.periodo || '—')}</b></div></div>
       <div class="ft-bloco"><div class="ft-bloco-tit">Histórico</div><ul class="ft-hist">${(v.log || []).map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>`;
     const fech = !!st.fechada, pode = podeEditar(), semDesconto = !N.valeTeveDesconto(v);
     const menu = fech || !pode ? '' : menuPontos('vale', [
+      ['Editar dados', 'folha', { v: 'editarVale', id: v.id }],
       semDesconto && ['Corrigir valor', 'folha', { v: 'corrigirVale', id: v.id }],
+      !semDesconto && !v.quitado && temCorrVale() && ['Corrigir valor do vale', 'folha', { v: 'corrigirValorVale', id: v.id }],
       semDesconto && ['Excluir vale', 'folha', { v: 'excluirVale', id: v.id }],
       v.quitadoManual && ['Desfazer quitação', 'desfazer-quitacao', { id: v.id }],
     ]);
@@ -879,11 +1093,8 @@
   }
 
   // ================================================================ TELA: CADASTRO
-  function telaCadastro(calc) {
-    const pode = podeEditar();
-    const abas = `<div class="ft-topo"><div>${chips([['gerentes', 'Gerentes'], ['config', 'Configurações']], ui.cadAba, 'cad-aba')}</div>
-      <div class="ft-topo-acoes">${ui.cadAba === 'gerentes' && pode ? botao('+ Novo gerente', 'novo-ger', null, 'primary ft-principal') : ''}</div></div>`;
-    if (ui.cadAba === 'config') return abas + telaConfig();
+  // Lista dos gerentes do cadastro (a busca atualiza só ela)
+  function listaCadastro(calc) {
     const b = ui.cadBusca.trim().toUpperCase();
     const ativos = st.gerentes.filter(g => g.ativo !== false), inativos = st.gerentes.filter(g => g.ativo === false);
     const vis = (ui.cadFiltro === 'ativos' ? ativos : inativos).filter(g => !b || g.nome.toUpperCase().includes(b)).sort((x, y) => x.nome.localeCompare(y.nome, 'pt-BR'));
@@ -894,12 +1105,27 @@
         <div class="ft-c2 ft-texto">${esc(resumoAcordo(g))}${div}</div>
         <div class="ft-c3">${g.ativo === false ? `<span class="ft-selo s-zerado">INATIVO</span>${g.saldoInicial ? `<small>guardado ${num(g.saldoInicial)}${g.saldoAConfirmar ? ' (conferir)' : ''}</small>` : ''}` : g.inativarNaProxima ? '<span class="ft-selo s-parcial">SAI NA PRÓXIMA</span>' : '<span class="ft-selo s-pago">ATIVO</span>'}</div><div class="ft-c4"></div></div>`;
     }).join('');
+    return lista(['Gerente', 'Como ganha', 'Situação', ''], linhas);
+  }
+  function telaCadastro(calc) {
+    const pode = podeEditar();
+    const abas = `<div class="ft-topo"><div>${chips([['gerentes', 'Gerentes'], ['config', 'Configurações']], ui.cadAba, 'cad-aba')}</div>
+      <div class="ft-topo-acoes">${ui.cadAba === 'gerentes' && pode ? botao('+ Novo gerente', 'novo-ger', null, 'primary ft-principal') : ''}</div></div>`;
+    if (ui.cadAba === 'config') return abas + telaConfig();
+    const ativos = st.gerentes.filter(g => g.ativo !== false), inativos = st.gerentes.filter(g => g.ativo === false);
     return abas + `<div class="card ft-card-lista"><div class="ft-filtros">${chips([['ativos', `Ativos ${ativos.length}`], ['inativos', `Inativos ${inativos.length}`]], ui.cadFiltro, 'cad-filtro')}
       <input type="search" class="ft-in ft-busca" placeholder="buscar" data-ft-c="cadBusca" data-ft-k="cadBusca" value="${esc(ui.cadBusca)}"></div>
-      ${lista(['Gerente', 'Como ganha', 'Situação', ''], linhas)}</div>
+      <div data-ft-lista>${listaCadastro(calc)}</div></div>
       <div class="ft-barra">${pode ? botao('+ Novo gerente', 'novo-ger', null, 'primary') : ''}</div>`;
   }
   function blocosPdf() { return Object.keys(st.pdf || {}); }
+  const mesmoNome = (a, b) => MAI(String(a ?? '').trim()) === MAI(String(b ?? '').trim());
+  // Nome no PDF: sugestões = blocos do PDF desta semana + os que já estão no cadastro (sem PDF também)
+  function sugestoesBloco() {
+    const out = [];
+    for (const b of blocosPdf().concat(...st.gerentes.map(x => [x.blocoPdf].concat((x.extrasPdf || []).map(e => e.bloco))))) if (b && !out.some(s => mesmoNome(s, b))) out.push(b);
+    return out.sort((a, b) => a.localeCompare(b, 'pt-BR'));
+  }
   function abrirGerente(id, secao) {
     const g = id ? N.gerente(id) : null;
     const base = g ? clone(g) : { id: '', nome: '', ativo: true, blocoPdf: '', plano: 'personalizado', supervisor: { pct: 0, base: 'liquido_menos_despesas' }, logins: [], despesas: [] };
@@ -915,8 +1141,8 @@
     const g = R.g, s = g.supervisor || (g.supervisor = {});
     const pode = podeEditar(), dis = pode ? '' : ' disabled';
     const mudou = JSON.stringify(g) !== R.orig;
-    const blocos = blocosPdf(); if (g.blocoPdf && !blocos.includes(g.blocoPdf)) blocos.push(g.blocoPdf);
-    const loginsBloco = ((st.pdf || {})[g.blocoPdf] || []).map(l => l.login);
+    const chaveBloco = g.blocoPdf ? blocosPdf().find(b => mesmoNome(b, g.blocoPdf)) : null;
+    const loginsBloco = ((st.pdf || {})[chaveBloco] || []).map(l => l.login);
     // prévia desta semana com o rascunho
     let previa = '';
     try {
@@ -959,14 +1185,23 @@
       ${ehResp ? '<div class="ft-nota">É o responsável desta rede: a cobrança da rede sai no nome dele.</div>' : ''}`;
     const resumoRede = redeAtual ? `${redeAtual.nome}${ehResp ? ' (responsável)' : g._redePct ? ` · ${g._redePct}%` : ''}` : 'não faz parte';
     const nDesp = (g.despesas || []).length;
+    // logins do bloco: os do PDF + os já escolhidos (mesmo sem PDF importado); "+ login" para digitar
+    const o = JSON.parse(R.orig), lps = [];
+    for (const l of loginsBloco.concat(mesmoNome(o.blocoPdf, g.blocoPdf) ? (o.loginsPdf || []) : [], g.loginsPdf || [])) if (l && !lps.some(x => mesmoNome(x, l))) lps.push(l);
+    const lpMarcado = l => (g.loginsPdf || []).some(x => mesmoNome(x, l));
+    const lpFora = l => !!st.pdf && !loginsBloco.some(x => mesmoNome(x, l));
+    const tiraBloco = pode && !st.fechada && !R.novo;
     const topo = `<div class="ft-gaveta-topo">
       ${linhaSituacaoGer(R)}
       ${avisoAtivoRede(R)}
       <div class="ft-campos">${campo('Nome', rIn('nome', g.nome))}
-        ${campo('Nome no PDF', `<select class="ft-in" data-ft-r="blocoPdf" data-ft-t="text" data-ft-k="r-bloco"${dis}><option value="">nenhum</option>${blocos.map(b => `<option value="${esc(b)}" ${b === g.blocoPdf ? 'selected' : ''}>${esc(b)}</option>`).join('')}</select>`)}</div>
+        ${campo('Nome no PDF', `<input type="text" class="ft-in" list="ftBlocosPdf" data-ft-r="blocoPdf" data-ft-t="text" data-ft-k="r-bloco" value="${esc(g.blocoPdf || '')}" placeholder="nenhum" autocomplete="off"${dis}><datalist id="ftBlocosPdf">${sugestoesBloco().map(b => `<option value="${esc(b)}"></option>`).join('')}</datalist>`,
+          st.pdf && g.blocoPdf && !chaveBloco ? '<span class="ft-ambar">Esse nome não veio no PDF desta semana. Confira se está escrito igual ao PDF.</span>' : '')}</div>
       ${g.blocoPdf ? `<label class="ft-check"><input type="checkbox" data-ft-r="_soAlguns" data-ft-t="bool" data-ft-k="r-so" ${g.loginsPdf ? 'checked' : ''}${dis}> usar só alguns logins deste bloco</label>
-        ${g.loginsPdf ? `<div class="ft-logins-pdf">${loginsBloco.map(l => `<label class="ft-check"><input type="checkbox" data-ft-r="_lpdf" data-ft-t="lpdf" value="${esc(l)}" data-ft-k="r-lp-${esc(l)}" ${g.loginsPdf.includes(l) ? 'checked' : ''}${dis}> ${esc(l)}</label>`).join('')}</div>` : ''}` : ''}
-      ${(g.extrasPdf || []).map(x => `<div class="ft-nota">Também usa do bloco ${esc(x.bloco)}: ${esc((x.logins || []).join(', '))}</div>`).join('')}
+        ${g.loginsPdf ? `<div class="ft-logins-pdf">${lps.map(l => `<label class="ft-check"><input type="checkbox" data-ft-r="_lpdf" data-ft-t="lpdf" value="${esc(l)}" data-ft-k="r-lp-${esc(l)}" ${lpMarcado(l) ? 'checked' : ''}${dis}> ${esc(l)}${lpFora(l) ? ' <small class="muted">não veio neste PDF</small>' : ''}</label>`).join('')
+          || `<span class="muted ft-pequeno">${st.pdf ? 'Esse nome não veio neste PDF.' : 'PDF desta semana ainda não importado.'} Digite os logins abaixo.</span>`}
+          ${pode && !st.fechada ? `<span class="ft-add ft-lp-novo"><input type="text" class="ft-in" data-ft-r="_novoLpdf" data-ft-t="novoLpdf" data-ft-k="r-lp-novo" placeholder="login no PDF" autocomplete="off" autocapitalize="off">${botao('+ login', 'add-login-pdf', null, 'btn-sm')}</span>` : ''}</div>` : ''}` : ''}
+      ${(g.extrasPdf || []).map(x => `<div class="ft-nota">Também usa do bloco <b>${esc(x.bloco)}</b>: ${esc(x.logins && x.logins.length ? x.logins.join(', ') : 'todos os logins')}${tiraBloco ? ` <button type="button" class="ft-link" data-ft-a="tirar-bloco" data-ft-id="${esc(g.id)}" data-ft-v="${esc(x.bloco)}">tirar este bloco</button>` : ''}</div>`).join('')}
       ${previa ? `<div class="ft-previa">${previa}</div>` : ''}</div>`;
     const corpo = secao('ganha', 'Como ele ganha', esc(resumoAcordo(g)), ganha)
       + secao('logins', 'Logins e corretores', `${nLog} login(s) · ${nCor} com %`, logins)
@@ -974,7 +1209,10 @@
       + secao('rede', 'Rede', esc(resumoRede), rede);
     const aviso = !pode ? '<div class="ft-alerta dentro">Só consulta: você não tem permissão para mudar o cadastro.</div>'
       : st.fechada ? '<div class="ft-alerta dentro">Semana fechada: o cadastro só muda depois de "Começar próxima semana" (ou reabrindo esta).</div>' : '';
-    return gavetaHtml({ titulo: R.novo ? 'Novo gerente' : g.nome, topo: aviso + topo, corpo, largura: 'larga',
+    // no celular o topo (situação, nome, PDF, prévia) rola junto com as seções: ficam parados só o
+    // cabeçalho e o Salvar. O que rola continua sendo .ft-gaveta-corpo (o render guarda a rolagem dele).
+    const celular = mobile();
+    return gavetaHtml({ titulo: R.novo ? 'Novo gerente' : g.nome, topo: celular ? '' : aviso + topo, corpo: celular ? aviso + topo + corpo : corpo, largura: 'larga',
       principal: st.fechada || !pode ? '' : mudou ? botao('Salvar', 'salvar-ger', null, 'primary ft-grande') : '<span class="muted ft-pequeno">Sem alterações.</span>',
       menu: mudou && pode ? botao('Desfazer alterações', 'cancelar-ger', null, 'ghost btn-sm') : '' });
   }
@@ -990,7 +1228,7 @@
     let sl, acao = '', nota;
     if (g.ativo === false) {
       sl = '<span class="ft-selo s-zerado">INATIVO</span>';
-      nota = `Fora das prestações e dos relatórios.${g.saldoInicial ? ` Saldo guardado: <b>${brl(g.saldoInicial)}</b>${g.saldoAConfirmar ? ' (a conferir)' : ''}; se voltar, entra como Semana passada.` : ''}`;
+      nota = `Fora das prestações e dos relatórios.${g.saldoInicial || edita ? ` Saldo guardado: <b>${brl(g.saldoInicial || 0)}</b>${g.saldoAConfirmar ? ' (a conferir)' : ''}${edita ? ` <button type="button" class="ft-link" data-ft-a="folha" data-ft-v="saldoGuardado" data-ft-id="${esc(g.id)}" aria-label="corrigir saldo guardado">✎ corrigir</button>` : ''}; se voltar, entra como Semana passada.` : ''}`;
       if (edita) acao = botao('Reativar', 'reativar', { id: g.id }, 'btn-sm');
     } else if (g.inativarNaProxima) {
       sl = '<span class="ft-selo s-parcial">SAI NA PRÓXIMA SEMANA</span>';
@@ -1009,16 +1247,19 @@
     return `<div class="ft-grid2">
       <div class="card ft-card-lista"><div class="ft-card-cab"><h3>Redes</h3>${pode ? botao('+ Nova rede', 'nova-rede', null, 'btn-sm') : ''}</div>
         ${lista(['Rede', 'Responsável', 'Sociedade', ''], st.redes.map(r => `<div class="ft-item" data-ft-a="abrir-rede" data-ft-id="${esc(r.id)}"><div class="ft-c1"><b>${esc(r.nome)}</b><small>${r.gerencias.map(nomeCurto).join(' + ') || 'sem membros'}</small></div><div class="ft-c2 ft-texto">${esc((N.gerente(r.responsavel) || {}).nome || '—')}</div><div class="ft-c3">${r.sociedade ? `<span class="ft-selo s-azul">SOCIEDADE ${r.sociedade.pct}%</span>` : '—'}</div><div class="ft-c4"></div></div>`).join(''))}</div>
-      <div class="card ft-card-lista"><div class="ft-card-cab"><h3>Tabelas de faixas</h3></div>
-        ${lista(['Tabela', 'Faixas', '', ''], st.tabelas.map(t => `<div class="ft-item" data-ft-a="abrir-faixa" data-ft-id="${esc(t.id)}"><div class="ft-c1"><b>${esc(t.nome)}</b></div><div class="ft-c2 ft-texto">${t.faixas.length} faixas</div><div class="ft-c3"></div><div class="ft-c4"></div></div>`).join(''))}</div>
+      <div class="card ft-card-lista"><div class="ft-card-cab"><h3>Tabelas de faixas</h3>${pode ? botao('+ Nova tabela', 'nova-tabela', null, 'btn-sm') : ''}</div>
+        ${lista(['Tabela', 'Faixas', 'Usada por', ''], st.tabelas.map(t => { const n = t.id === 'escalonado' ? 0 : N.quemUsaTabela(t.id).length; return `<div class="ft-item" data-ft-a="abrir-faixa" data-ft-id="${esc(t.id)}"><div class="ft-c1"><b>${esc(t.nome)}</b></div><div class="ft-c2 ft-texto">${t.faixas.length} faixas</div><div class="ft-c3">${t.id === 'escalonado' ? '<small class="muted">supervisor escalonado</small>' : `<small class="muted">${n ? `${n} login(s)` : 'nenhum login'}</small>`}</div><div class="ft-c4"></div></div>`; }).join(''))}</div>
       <div class="card"><div class="ft-card-cab"><h3>Sócios</h3><span class="ft-selo ${okPct ? 's-pago' : 's-erro'}">${somaPct}% ${okPct ? '✓' : '— precisa dar 100%'}</span></div>
-        ${st.socios.map((s, i) => `<div class="ft-lin"><span>${esc(s.nome)}</span><span class="ft-pct"><input type="text" inputmode="decimal" class="ft-in num" data-ft-c="socio" data-ft-v="${i}" data-ft-k="socio-${i}" value="${esc(s.pct)}"${dis}>%</span></div>`).join('')}
-        <small class="muted">Só divide quando o saldo real da semana é positivo.</small></div>
+        ${st.socios.map((s, i) => `<div class="ft-lin ft-socio"><input type="text" class="ft-in ft-socio-nome" data-ft-c="socioNome" data-ft-v="${i}" data-ft-k="socioNome-${i}" value="${esc(s.nome)}" aria-label="nome do sócio"${dis}><span class="ft-lin-acoes"><span class="ft-pct"><input type="text" inputmode="decimal" class="ft-in num" data-ft-c="socio" data-ft-v="${i}" data-ft-k="socio-${i}" value="${esc(s.pct)}"${dis}>%</span>${pode && !st.fechada ? `<button type="button" class="ft-link" data-ft-a="rm-socio" data-ft-v="${i}">remover</button>` : ''}</span></div>`).join('') || '<div class="muted ft-pequeno">Nenhum sócio.</div>'}
+        ${pode && !st.fechada ? botao('+ Sócio', 'folha', { v: 'socio' }, 'btn-sm') : ''}
+        <small class="muted">Só divide quando o saldo real da semana é positivo. A soma precisa dar 100% para fechar a semana.</small></div>
       <div class="card"><div class="ft-card-cab"><h3>Contas</h3></div>
-        ${st.contas.map((c, i) => `<div class="ft-lin"><span>${esc(c)}</span>${pode ? `<button type="button" class="ft-link" data-ft-a="rm-conta" data-ft-v="${i}">remover</button>` : ''}</div>`).join('') || '<div class="muted ft-pequeno">Nenhuma conta.</div>'}
+        ${st.contas.map((c, i) => `<div class="ft-lin"><span>${esc(c)}</span>${pode ? `<span class="ft-lin-acoes">${st.fechada ? '' : `<button type="button" class="ft-link" data-ft-a="editar-conta" data-ft-v="${esc(c)}" aria-label="renomear ${esc(c)}">✎ renomear</button>`}<button type="button" class="ft-link" data-ft-a="rm-conta" data-ft-v="${i}">remover</button></span>` : ''}</div>`).join('') || '<div class="muted ft-pequeno">Nenhuma conta.</div>'}
         ${pode ? `<div class="ft-add"><input type="text" class="ft-in" placeholder="nova conta" data-ft-k="novaConta">${botao('+ Conta', 'add-conta', null, 'btn-sm')}</div>` : ''}</div>
       <div class="card"><div class="ft-card-cab"><h3>Mensagem do WhatsApp</h3></div>
-        <textarea class="ft-in ft-msg" data-ft-c="msg" data-ft-k="msg" rows="4"${pode ? '' : ' disabled'}>${esc(st.mensagemModelo)}</textarea><small class="muted">O @ fica para você marcar a pessoa no grupo.</small></div>
+        <textarea class="ft-in ft-msg" data-ft-c="msg" data-ft-k="msg" rows="4"${pode ? '' : ' disabled'}>${esc(st.mensagemModelo)}</textarea><small class="muted">O @ fica para você marcar a pessoa no grupo. Pode usar {nome} (nome de quem recebe a imagem) e {semana} (ex.: ${esc(N.rotuloSemana())}).</small></div>
+      <div class="card"><div class="ft-card-cab"><h3>Lembrete de cobrança (WhatsApp)</h3></div>
+        <textarea class="ft-in ft-msg" data-ft-c="lembrete" data-ft-k="lembrete" rows="4"${pode ? '' : ' disabled'}>${esc(N.lembreteWhatsApp())}</textarea><small class="muted">Vai pelo "Lembrar no WhatsApp" (⋯ da gaveta) de quem está em aberto. Pode usar {falta} (o que falta pagar agora), {semana} e {nome}.</small></div>
     </div>`;
   }
   function gavetaRede() {
@@ -1028,19 +1269,24 @@
       ${campo('Responsável (a cobrança sai no nome dele)', `<select class="ft-in" data-ft-rr="responsavel" data-ft-k="rr-resp"${dis}><option value="" ${r.responsavel ? '' : 'selected'}>escolha…</option>${st.gerentes.filter(g => g.ativo !== false).map(g => `<option value="${esc(g.id)}" ${r.responsavel === g.id ? 'selected' : ''}>${esc(g.nome)}</option>`).join('')}</select>`)}
       <label class="ft-check"><input type="checkbox" data-ft-rr="_soc" data-ft-k="rr-soc" ${r.sociedade ? 'checked' : ''}${dis}> Sociedade (divide o resultado da rede)</label>
       ${r.sociedade ? `<div class="ft-campos">${campo('% do sócio', `<input type="text" inputmode="decimal" class="ft-in num" data-ft-rr="_socPct" data-ft-k="rr-pct" value="${esc(r.sociedade.pct)}"${dis}>`)}${campo('Dívida guardada hoje', `<input type="text" inputmode="decimal" class="ft-in num" data-ft-rr="_divida" data-ft-k="rr-div" value="${num(R.divida)}"${dis}>`)}</div>` : ''}
-      <div class="ft-bloco"><div class="ft-bloco-tit">Membros</div>${r.gerencias.map(id => `<div class="ft-lin"><span>${esc((N.gerente(id) || {}).nome || id)}${id === r.responsavel ? ' <small>(responsável)</small>' : ''}</span></div>`).join('') || '<div class="muted">Nenhum. O responsável entra como primeiro membro ao salvar.</div>'}<small class="muted">Para incluir ou tirar alguém, use a ficha do gerente (seção Rede).</small></div>`;
-    return gavetaHtml({ titulo: R.novo ? 'Nova rede' : r.nome, corpo, topo: st.fechada ? '<div class="ft-alerta dentro">Semana fechada: mudanças só na próxima semana.</div>' : '',
-      principal: st.fechada || !pode ? '' : (mudou || R.novo || R.dividaMudou) ? botao('Salvar', 'salvar-rede', null, 'primary ft-grande') : '<span class="muted ft-pequeno">Sem alterações.</span>' });
+      <div class="ft-bloco"><div class="ft-bloco-tit">Membros</div>${r.gerencias.map(id => `<div class="ft-lin"><span>${N.gerente(id) && !R.novo ? `<button type="button" class="ft-link" data-ft-a="abrir-ger" data-ft-id="${esc(id)}">${esc(N.gerente(id).nome)}</button>` : esc(id)}${id === r.responsavel ? ' <small>(responsável)</small>' : ''}</span></div>`).join('') || '<div class="muted">Nenhum. O responsável entra como primeiro membro ao salvar.</div>'}<small class="muted">Para incluir ou tirar alguém, use a ficha do gerente (seção Rede): toque no nome.</small></div>`;
+    const menu = st.fechada || !pode || R.novo ? '' : menuPontos('rede-g', [['Excluir rede', 'excluir-rede', { id: r.id }]]);
+    return gavetaHtml({ titulo: R.novo ? 'Nova rede' : r.nome, corpo, menu, topo: st.fechada ? '<div class="ft-alerta dentro">Semana fechada: mudanças só na próxima semana.</div>' : '',
+      principal: st.fechada || !pode ? '' : (mudou || R.novo || R.dividaMudou) ? botao('Salvar', 'salvar-rede', null, 'primary ft-grande') : '<span class="muted ft-pequeno ft-rod-texto">Sem alterações.</span>' });
   }
   function gavetaFaixa() {
     const R = ui.rascFaixa; if (!R) { ui.gaveta = null; return ''; }
     const mudou = JSON.stringify(R.t) !== R.orig, pode = podeEditar(), dis = pode ? '' : ' disabled';
-    const corpo = `<div class="ft-faixas-cab"><span>A partir de (produção)</span><span>Ajuda</span><span></span></div>
+    const uso = R.novo || R.t.id === 'escalonado' ? [] : N.quemUsaTabela(R.t.id);
+    const corpo = `${campo('Nome da tabela', `<input type="text" class="ft-in" data-ft-ff="nome" data-ft-k="ff-nome" value="${esc(R.t.nome)}" placeholder="ex.: Ajuda cambistas Rael"${dis}>`)}
+      ${uso.length ? `<div class="ft-nota">Usada por: ${uso.map(u => esc(`${u.gerente} (${u.login})`)).join(', ')}</div>` : ''}
+      <div class="ft-faixas-cab"><span>A partir de (produção)</span><span>Ajuda</span><span></span></div>
       ${R.t.faixas.map((f, i) => `<div class="ft-faixas-lin"><input type="text" inputmode="decimal" class="ft-in num" data-ft-ff="${i}.min" data-ft-k="ff-${i}-min" value="${num(f.min)}"${dis}><input type="text" inputmode="decimal" class="ft-in num" data-ft-ff="${i}.valor" data-ft-k="ff-${i}-v" value="${num(f.valor)}"${dis}>${pode ? `<button type="button" class="ft-link" data-ft-a="rm-faixa" data-ft-v="${i}">remover</button>` : '<span></span>'}</div>`).join('')}
       ${pode ? botao('+ Faixa', 'add-faixa', null, 'btn-sm') : ''}
       ${R.t.id === 'escalonado' ? '<p class="muted ft-pequeno">Produção a partir de R$ 5.000,00 entra na faixa; abaixo disso a comissão é de 15%.</p>' : ''}`;
-    return gavetaHtml({ titulo: R.t.nome, corpo, topo: st.fechada ? '<div class="ft-alerta dentro">Semana fechada: mudanças só na próxima semana.</div>' : '',
-      principal: st.fechada || !pode ? '' : mudou ? botao('Salvar', 'salvar-faixa', null, 'primary ft-grande') : '<span class="muted ft-pequeno">Sem alterações.</span>' });
+    const menu = st.fechada || !pode || R.novo || R.t.id === 'escalonado' ? '' : menuPontos('faixa-g', [['Excluir tabela', 'excluir-tabela', { id: R.t.id }]]);
+    return gavetaHtml({ titulo: R.novo ? 'Nova tabela' : JSON.parse(R.orig).nome, corpo, menu, topo: st.fechada ? '<div class="ft-alerta dentro">Semana fechada: mudanças só na próxima semana.</div>' : '',
+      principal: st.fechada || !pode ? '' : mudou || R.novo ? botao('Salvar', 'salvar-faixa', null, 'primary ft-grande') : '<span class="muted ft-pequeno ft-rod-texto">Sem alterações.</span>' });
   }
 
   // ================================================================ GAVETAS / FOLHAS
@@ -1050,6 +1296,7 @@
     return f ? f(calc) : '';
   }
   const chipsContas = c => `<div class="ft-chips">${st.contas.map(x => `<button type="button" class="ft-chip ${c.conta === x ? 'on' : ''}" data-ft-a="conta" data-ft-v="${esc(x)}">${esc(x)}</button>`).join('') || '<span class="muted ft-pequeno">Cadastre as contas em Cadastro Futebol › Configurações.</span>'}</div>`;
+  const avisoContaLembrada = c => (c.contaLembrada && c.conta === c.contaLembrada ? '<small class="muted ft-conta-lembrada">mesma conta da última vez</small>' : '');
   function camadaFolha(calc) {
     if (!ui.folha) return '';
     const F = ui.folha, c = F.campos;
@@ -1057,12 +1304,14 @@
       const cob = calc.cobs.find(x => x.id === F.id); if (!cob) return '';
       const rec = recebe(cob), falta = rec ? Math.abs(cob.baixa.resta) : livrePagar(cob);
       if (c.valor === undefined) c.valor = num(Math.max(0, falta));
-      if (!c.conta) c.conta = ui.ultimaConta[cob.id] || st.contas[0];
+      // conta: a usada da última vez com esta cobrança (gravada no banco), só se ainda existir
+      if (!c.conta) { const aba = ui.ultimaConta[cob.id]; c.contaLembrada = lembrada(cob.id, rec ? 'entrada' : 'saida') || (st.contas.includes(aba) ? aba : null); c.conta = c.contaLembrada || st.contas[0]; }
       const ja = st.baixas[cob.id] || [], pend = cob.pendente || 0;
       return folhaHtml({ titulo: `${rec ? 'Receber de' : 'Pagar para'} ${cob.nome}`, corpo: `
         <div class="ft-lin"><span>${valorTexto(cob.total)}${ja.length ? ` · já lançado ${num(ja.reduce((t, b) => t + b.valor, 0))}` : ''}${pend ? ` · aguardando ${num(pend)}` : ''}</span><b>falta ${num(falta)}</b></div>
         ${campo('Valor', `<input type="text" inputmode="decimal" class="ft-in num grande" data-ft-f="valor" data-ft-k="f-valor" value="${esc(c.valor)}">`)}
-        ${c.tipo !== 'adiantamento' ? `<div class="ft-campo"><span>${rec ? 'Entrou na conta' : 'Sai da conta'}</span>${chipsContas(c)}</div>` : ''}
+        ${rec && c.tipo !== 'adiantamento' ? campoData(c) : ''}
+        ${c.tipo !== 'adiantamento' ? `<div class="ft-campo"><span>${rec ? 'Entrou na conta' : 'Sai da conta'}</span>${chipsContas(c)}${avisoContaLembrada(c)}</div>` : ''}
         ${rec ? `<label class="ft-check ft-pequeno"><input type="checkbox" data-ft-f="adiant" data-ft-k="f-ad" ${c.tipo === 'adiantamento' ? 'checked' : ''}> este dinheiro já foi contado no caixa antes (só quita, não soma de novo no fechamento)</label>` : ''}
         <small class="muted">${rec ? (c.tipo === 'adiantamento' ? 'Não vai para o caixa de novo.' : 'O recebimento entra direto no caixa (Financeiro).') : 'O pagamento vai para o Financeiro aprovar (Pagamentos pendentes). Só conta como pago depois da aprovação.'}</small>
         <div class="ft-frase" data-ft-frase>${fraseBaixa(cob, c.valor)}</div>
@@ -1074,42 +1323,82 @@
       c.tipo = c.tipo || 'adiantamento';
       const s = g.supervisor || {};
       if (c.tipo === 'semanaPassada' && c.valor === undefined) c.valor = num(N.semanaPassadaDe(g));
-      const dica = { adiantamento: 'a empresa mandou dinheiro ao gerente nesta semana (aumenta o que ele paga)', credito: 'o gerente depositou antes ou mandou a mais (diminui o que ele paga). Não lance o mesmo dinheiro de novo em Receber.', avulsa: 'despesa só desta semana', semanaPassada: 'saldo das semanas anteriores: positivo = o gerente deve; negativo (com −) = a favor do gerente. Troca o valor automático.' }[c.tipo];
-      return folhaHtml({ titulo: `+ Ajuste · ${g.nome}`, corpo: `
+      const dica = { adiantamento: 'a empresa mandou dinheiro ao gerente nesta semana (aumenta o que ele paga)', credito: 'o gerente depositou antes ou mandou a mais (diminui o que ele paga). Não lance o mesmo dinheiro de novo em Receber.', avulsa: 'despesas só desta semana: uma por linha', semanaPassada: mobile() ? 'saldo das semanas anteriores: "Gerente deve" = positivo; "A favor do gerente" = negativo (com −). Troca o valor automático.' : 'saldo das semanas anteriores: positivo = o gerente deve; negativo (com −) = a favor do gerente. Troca o valor automático.' }[c.tipo];
+      if (c.tipo === 'avulsa' && !Array.isArray(c.linhas)) c.linhas = [linhaDespVazia()];
+      return folhaHtml({ titulo: `+ Ajuste · ${g.nome}`, largura: c.tipo === 'avulsa' ? 'media' : '', corpo: `
         <div class="ft-chips">${[['adiantamento', 'Adiantamento'], ['credito', 'Crédito'], ['avulsa', 'Despesa avulsa'], ['semanaPassada', 'Semana passada']].map(([v, t]) => `<button type="button" class="ft-chip ${c.tipo === v ? 'on' : ''}" data-ft-a="tipo-ajuste" data-ft-v="${v}">${t}</button>`).join('')}</div>
         <small class="muted">${dica}</small>
-        ${campo('Valor', `<input type="text" inputmode="decimal" class="ft-in num grande" data-ft-f="valor" data-ft-k="f-valor" value="${esc(c.valor || '')}" placeholder="0,00">`)}
-        ${c.tipo === 'avulsa' ? campo('Descrição', `<input type="text" class="ft-in" data-ft-f="nome" data-ft-k="f-nome" value="${esc(c.nome || '')}" placeholder="ex.: reparo do PC">`)
-          + `<label class="ft-check ft-pequeno"><input type="checkbox" data-ft-f="abate" data-ft-k="f-ab" ${s.base === 'liquido' ? 'disabled' : (c.abate ? 'checked' : '')}> desconta da base da comissão${s.base === 'liquido' ? ' (não: este gerente ganha direto no líquido)' : ''}</label>` : ''}
+        ${c.tipo === 'avulsa' ? linhasDespHtml(c, s)
+          : campo('Valor', `<input type="text" inputmode="decimal" class="ft-in num grande" data-ft-f="valor" data-ft-k="f-valor" value="${esc(c.valor || '')}" placeholder="0,00">`)}
+        ${c.tipo === 'semanaPassada' && mobile() ? `<div class="ft-chips ft-sinal" data-ft-sinal>${chipsSinal(c.valor)}</div>` : ''}
         <div class="ft-frase" data-ft-frase>${fraseAjuste(F.id, c)}</div>`,
         principal: botao(c.tipo === 'semanaPassada' ? 'Salvar' : 'Adicionar', 'ok-ajuste', null, 'primary ft-grande') });
     }
     if (F.tipo === 'pdf') return folhaPdf();
+    if (F.tipo === 'corrigirLogin') return folhaCorrigirLogin(F, c);
+    if (F.tipo === 'despesas-planilha') return folhaDespPlanilha(c);
     if (F.tipo === 'imagem') {
-      const p = partesImg(F.id);
-      return folhaHtml({ titulo: `Imagem · ${nomeDe(p.id)}${p.visao === 'empresa' ? ' (com o % do responsável)' : ''}`, largura: 'media', corpo: `<div class="ft-img-grande"><canvas data-ft-img="${esc(F.id)}"></canvas></div>`,
-        principal: botao('Baixar imagem', 'baixar-img', { id: F.id }, 'primary') + ' ' + botao('Copiar imagem', 'copiar-img', { id: F.id }) });
+      const p = partesImg(F.id), titulo = `Imagem · ${nomeDe(p.id)}${p.visao === 'empresa' ? ' (com o % do responsável)' : ''}`;
+      // PNG pronto: <img> (o toque longo oferece Salvar / Copiar). Ainda não: canvas, como antes.
+      const e = pngPronto(calc, F.id);
+      if (e && !e.url) try { e.url = URL.createObjectURL(e.blob); } catch (_) { /* sem URL de arquivo */ }
+      const img = e && e.url ? `<img src="${esc(e.url)}" alt="${esc(titulo)}">` : `<canvas data-ft-img="${esc(F.id)}"></canvas>`;
+      const comp = podeCompartilharImg() ? botao('Compartilhar imagem', 'compartilhar-img', { id: F.id }, 'primary') + ' ' : '';
+      return folhaHtml({ titulo, largura: 'media', corpo: `<div class="ft-img-grande">${img}</div>${e && e.url && mobile() ? '<small class="muted">Toque e segure a imagem para salvar ou copiar.</small>' : ''}`,
+        principal: comp + botao('Baixar imagem', 'baixar-img', { id: F.id }, comp ? '' : 'primary') + ' ' + botao('Copiar imagem', 'copiar-img', { id: F.id }) });
     }
     if (F.tipo === 'avulso') {
-      c.tipo = c.tipo || F.visao || 'entrada'; c.conta = c.conta || st.contas[0]; if (c.pago === undefined) c.pago = true;
+      c.tipo = c.tipo || F.visao || 'entrada'; if (c.pago === undefined) c.pago = true;
+      // conta: a última usada neste tipo de avulso (segue o tipo enquanto a pessoa não escolher outra)
+      if (!c.conta) { c.contaLembrada = lembrada(null, c.tipo === 'saida' ? 'saida' : 'entrada'); c.conta = c.contaLembrada || st.contas[0]; c.contaAuto = true; }
       const saida = c.tipo === 'saida';
       const contaVisivel = !saida || c.pago;
+      // pagos na semana passada (o que ainda não foi lançado nesta): o chip só preenche e deixa em aberto
+      const repetir = saida ? avulsosParaRepetir() : [];
       return folhaHtml({ titulo: saida ? '+ Pagamento da semana' : '+ Entrada avulsa', corpo: `
         <div class="ft-chips">${[['entrada', 'Entrada'], ['saida', 'Pagamento (saída)']].map(([v, t]) => `<button type="button" class="ft-chip ${c.tipo === v ? 'on' : ''}" data-ft-a="tipo-avulso" data-ft-v="${v}">${t}</button>`).join('')}</div>
+        ${repetir.length ? `<div class="ft-campo"><span>Pagos na semana passada (toque para repetir)</span><div class="ft-chips">${repetir.map(({ a, i }) => `<button type="button" class="ft-chip ${c.desc === a.descricao && lerValor(c.valor) === a.valor ? 'on' : ''}" data-ft-a="avulso-anterior" data-ft-v="${i}">${esc(a.descricao)} ${num(a.valor)}</button>`).join('')}</div></div>` : ''}
         ${campo('Descrição', `<input type="text" class="ft-in" data-ft-f="desc" data-ft-k="f-desc" value="${esc(c.desc || '')}" placeholder="${saida ? 'ex.: JUROS BETPLAY, FINANCEIRO 15/12' : 'ex.: ELIEZIO 19/12'}">`)}
         ${campo('Valor', `<input type="text" inputmode="decimal" class="ft-in num" data-ft-f="valor" data-ft-k="f-valor" value="${esc(c.valor || '')}" placeholder="0,00">`)}
+        ${saida ? '' : campoData(c)}
         ${saida ? `<div class="ft-chips">${[[true, 'Enviar para aprovação'], [false, 'Fica em aberto']].map(([v, t]) => `<button type="button" class="ft-chip ${c.pago === v ? 'on' : ''}" data-ft-a="pago-avulso" data-ft-v="${v}">${t}</button>`).join('')}</div>` : ''}
-        ${contaVisivel ? `<div class="ft-campo"><span>${saida ? 'Sai da conta' : 'Recebido por (conta)'}</span>${chipsContas(c)}</div>` : ''}
+        ${contaVisivel ? `<div class="ft-campo"><span>${saida ? 'Sai da conta' : 'Recebido por (conta)'}</span>${chipsContas(c)}${avisoContaLembrada(c)}</div>` : ''}
         <small class="muted">${!saida ? 'A entrada vai direto para o caixa (Financeiro).' : c.pago ? 'Vai para o Financeiro aprovar. Só entra no caixa e no fechamento depois de aprovado.' : 'Fica em "Pagamentos" como EM ABERTO. Depois use "Enviar para aprovação".'}</small>`,
         principal: botao(saida && c.pago ? 'Enviar para aprovação' : 'Adicionar', 'ok-avulso', null, 'primary ft-grande') });
     }
     if (F.tipo === 'pagarAvulso') {
       const a = st.avulsos.find(x => mesmo(x.id, F.id)); if (!a) return '';
-      c.conta = c.conta || a.conta || st.contas[0];
-      return folhaHtml({ titulo: `Enviar para aprovação · ${a.descricao}`, corpo: `<div class="ft-lin"><span>Valor</span><b>${brl(a.valor)}</b></div><div class="ft-campo"><span>Sai da conta</span>${chipsContas(c)}</div>
+      if (!c.conta) { c.contaLembrada = a.conta ? null : lembrada(null, 'saida'); c.conta = a.conta || c.contaLembrada || st.contas[0]; }
+      return folhaHtml({ titulo: `Enviar para aprovação · ${a.descricao}`, corpo: `<div class="ft-lin"><span>Valor</span><b>${brl(a.valor)}</b></div><div class="ft-campo"><span>Sai da conta</span>${chipsContas(c)}${avisoContaLembrada(c)}</div>
         <small class="muted">Vai para o Financeiro aprovar (Pagamentos pendentes). Só entra no caixa depois de aprovado.</small>`,
         principal: botao('Enviar para aprovação', 'ok-pagar-avulso', null, 'primary ft-grande') });
     }
+    if (F.tipo === 'editarAvulso') {
+      // pagamento avulso EM ABERTO: só descrição e valor (ainda não foi ao Financeiro)
+      const a = st.avulsos.find(x => mesmo(x.id, F.id) && x.tipo === 'saida'); if (!a) return '';
+      if (c.desc === undefined) { c.desc = a.descricao; c.valor = num(a.valor); }
+      const aberto = a.pago === false && !a.codigo;
+      return folhaHtml({ titulo: `Editar pagamento · ${a.descricao}`, corpo: `
+        ${campo('Descrição', `<input type="text" class="ft-in" data-ft-f="desc" data-ft-k="f-desc" value="${esc(c.desc)}">`)}
+        ${campo('Valor', `<input type="text" inputmode="decimal" class="ft-in num grande" data-ft-f="valor" data-ft-k="f-valor" value="${esc(c.valor)}" placeholder="0,00">`)}
+        <small class="muted">${aberto ? 'Ainda não foi para o Financeiro: muda só aqui na prestação. Para pagar, use depois "Enviar para aprovação".' : 'Esse pagamento já foi enviado ao Financeiro. Cancele o envio antes de editar.'}</small>`,
+        principal: aberto ? botao('Salvar', 'ok-editar-avulso', null, 'primary ft-grande') : '' });
+    }
+    if (F.tipo === 'editarDesp') {
+      // despesa avulsa já lançada na prestação do gerente (F.id = gerente, F.visao = id da despesa)
+      const g = N.gerente(F.id), a = g ? (N.lanc(g.id).avulsas || []).find(x => mesmo(x.id, F.visao)) : null;
+      if (!g || !a) return '';
+      if (c.desc === undefined) { c.desc = a.nome; c.valor = num(a.valor); c.abate = !!a.abateBase; }
+      const semBase = (g.supervisor || {}).base === 'liquido';
+      return folhaHtml({ titulo: `Despesa avulsa · ${g.nome}`, corpo: `
+        ${campo('Descrição', `<input type="text" class="ft-in" data-ft-f="desc" data-ft-k="f-desc" value="${esc(c.desc)}">`)}
+        ${campo('Valor', `<input type="text" inputmode="decimal" class="ft-in num grande" data-ft-f="valor" data-ft-k="f-valor" value="${esc(c.valor)}" placeholder="0,00">`)}
+        ${semBase ? '<small class="muted">Este gerente ganha direto no líquido: a despesa não desconta da base.</small>'
+          : `<label class="ft-check ft-pequeno"><input type="checkbox" data-ft-f="abate" data-ft-k="f-abate" ${c.abate ? 'checked' : ''}> desconta da base</label>`}
+        <div class="ft-frase" data-ft-frase>${fraseDaFolha()}</div>`,
+        principal: botao('Salvar', 'ok-editar-desp', null, 'primary ft-grande') + ' ' + botao('Remover', 'rm-avulsa', { id: g.id, v: a.id }) });
+    }
+    if (F.tipo === 'receberVarios') return folhaReceberVarios(calc, c);
     if (F.tipo === 'datas') {
       if (c.dia === undefined) c.dia = st.semana.ini;
       return folhaHtml({ titulo: 'Datas da semana', corpo: campo('Um dia qualquer da semana da prestação', `<input type="date" class="ft-in" data-ft-f="dia" data-ft-k="f-dia" value="${esc(c.dia)}">`,
@@ -1127,9 +1416,14 @@
       if (!window.FutebolRelatorios) return folhaHtml({ titulo: 'Relatório em PDF', corpo: '<p>O gerador de PDF ainda não carregou. Recarregue a página.</p>' });
       if (h && !snap) return folhaHtml({ titulo: 'Relatório em PDF', corpo: '<p>Abrindo a semana guardada…</p>' });
       if (!h && !st.pdf) return folhaHtml({ titulo: 'Relatório em PDF', corpo: '<p>Ainda não há prestações nesta semana.</p>' });
+      // no celular (quando dá para compartilhar o arquivo): Compartilhar é o principal, e dá para escolher
+      // só este relatório ou os 3. Compartilhar só com o toque da pessoa (o navegador exige).
+      const cel = mobile() && compartilhaPdf(), so = TIPOS_REL[F.id] ? F.id : (TIPOS_REL[ui.fechAba] ? ui.fechAba : 'fechamento');
+      const escolha = cel && !h ? chips([[so, `Só ${TIPOS_REL[so]}`], ['todos', 'Os 3 relatórios']], F.id, 'rel-tipo') : '';
       return folhaHtml({ titulo: `${F.id === 'todos' ? 'PDF · Recebimentos, Pagamentos e Fechamento' : `PDF · ${TIPOS_REL[F.id]}`}${snap ? ` · ${snap.rotulo}` : ''}`, largura: 'relatorio',
-        corpo: `<p class="muted ft-pequeno">É assim que o PDF sai para os diretores.${snap ? ' Semana já encerrada.' : st.fechada ? '' : ' A semana ainda está aberta: o relatório mostra o que já foi lançado até agora (sai marcado como PARCIAL).'}</p>${tipos.map(t => `<div class="ft-rel-prev"><canvas data-ft-rel="${t}" data-ft-hist="${esc(h)}"></canvas></div>`).join('')}`,
-        principal: botao('Baixar PDF', 'pdf-baixar', { id: F.id, x: h }, 'primary') + ' ' + botao('Compartilhar', 'pdf-compartilhar', { id: F.id, x: h }) });
+        corpo: `${escolha}<p class="muted ft-pequeno">É assim que o PDF sai para os diretores.${snap ? ' Semana já encerrada.' : st.fechada ? '' : ' A semana ainda está aberta: o relatório mostra o que já foi lançado até agora (sai marcado como PARCIAL).'}</p>${tipos.map(t => `<div class="ft-rel-prev"><canvas data-ft-rel="${t}" data-ft-hist="${esc(h)}"></canvas></div>`).join('')}`,
+        principal: cel ? botao('Compartilhar', 'pdf-compartilhar', { id: F.id, x: h }, 'primary ft-grande') + ' ' + botao('Baixar PDF', 'pdf-baixar', { id: F.id, x: h })
+          : botao('Baixar PDF', 'pdf-baixar', { id: F.id, x: h }, 'primary') + ' ' + botao('Compartilhar', 'pdf-compartilhar', { id: F.id, x: h }) });
     }
     if (F.tipo === 'historico') {
       let corpo;
@@ -1163,6 +1457,28 @@
           : `<p>${esc(g.nome)} sai das prestações, dos recebimentos, dos pagamentos e do fechamento.</p><p>Fica guardado o saldo <b>${brl(N.semanaPassadaDe(g))}</b>: se ele voltar, entra como Semana passada.</p>`;
       return folhaHtml({ titulo: `Inativar ${g.nome}`, corpo, principal: resp ? '' : botao(mov ? 'Inativar a partir da próxima semana' : 'Inativar agora', 'ok-inativar', null, 'primary ft-grande') });
     }
+    if (F.tipo === 'saldoGuardado') {
+      const g = N.gerente(F.id); if (!g || g.ativo !== false) return '';
+      if (c.valor === undefined) { c.valor = num(g.saldoInicial || 0); c.conferido = !g.saldoAConfirmar; }
+      return folhaHtml({ titulo: `Saldo guardado · ${g.nome}`, corpo: `${campo('Saldo guardado', `<input type="text" inputmode="decimal" class="ft-in num grande" data-ft-f="valor" data-ft-k="f-valor" value="${esc(c.valor)}">`,
+        'positivo = o gerente deve; negativo (com −) = a favor do gerente. Se ele voltar, entra como Semana passada.')}
+        <button type="button" class="ft-link" data-ft-a="saldo-sinal">± trocar o sinal</button>
+        ${chips([['n', 'A conferir'], ['s', 'Conferido']], c.conferido ? 's' : 'n', 'saldo-conf')}`,
+        principal: botao('Salvar', 'ok-saldo-guardado', null, 'primary ft-grande') });
+    }
+    if (F.tipo === 'socio') {
+      return folhaHtml({ titulo: '+ Sócio', corpo: `<div class="ft-campos">${campo('Nome', `<input type="text" class="ft-in" data-ft-f="nome" data-ft-k="f-socio-nome" value="${esc(c.nome || '')}">`)}
+        ${campo('%', `<input type="text" inputmode="decimal" class="ft-in num" data-ft-f="pct" data-ft-k="f-socio-pct" value="${esc(c.pct || '')}" placeholder="0">`)}</div>
+        <small class="muted">Ajuste o % dos outros sócios depois: a soma precisa dar 100% para fechar a semana.</small>`,
+        principal: botao('Incluir sócio', 'ok-socio', null, 'primary ft-grande') });
+    }
+    if (F.tipo === 'conta') {
+      if (!st.contas.includes(F.id)) return '';
+      if (c.nome === undefined) c.nome = F.id;
+      return folhaHtml({ titulo: `Renomear conta · ${F.id}`, corpo: campo('Nome da conta', `<input type="text" class="ft-in" data-ft-f="nome" data-ft-k="f-conta-nome" value="${esc(c.nome)}">`,
+        'Os lançamentos das semanas anteriores (e o que já está no Financeiro) continuam com o nome antigo.'),
+        principal: botao('Salvar', 'ok-conta', null, 'primary ft-grande') });
+    }
     if (F.tipo === 'novoVale') {
       const ativosOrd = st.gerentes.filter(g => g.ativo !== false).sort((a, b) => a.nome.localeCompare(b.nome, 'pt-BR'));
       c.ger = c.ger || (ativosOrd[0] || {}).id || '';
@@ -1172,8 +1488,19 @@
         ${campo('Gerente', `<select class="ft-in" data-ft-f="ger" data-ft-k="f-ger">${ativosOrd.map(g => `<option value="${esc(g.id)}" ${c.ger === g.id ? 'selected' : ''}>${esc(g.nome)}</option>`).join('')}</select>`)}
         <div class="ft-campos">${campo('Código', `<input type="text" class="ft-in" data-ft-f="cod" data-ft-k="f-cod" value="${esc(c.cod)}">`)}${campo('Valor', `<input type="text" inputmode="decimal" class="ft-in num" data-ft-f="valor" data-ft-k="f-valor" value="${esc(c.valor || '')}" placeholder="0,00">`)}</div>
         ${campo('Como vai pagar', `<input type="text" class="ft-in" data-ft-f="obs" data-ft-k="f-obs" value="${esc(c.obs || '')}" placeholder="ex.: 100 por semana">`)}
-        ${campo('Período', `<input type="text" class="ft-in" data-ft-f="periodo" data-ft-k="f-per" value="${esc(c.periodo)}">`)}`,
+        <div class="ft-campos">${campo('Parcela por semana', `<input type="text" inputmode="decimal" class="ft-in num" data-ft-f="parcela" data-ft-k="f-parcela" value="${esc(c.parcela || '')}" placeholder="opcional">`, 'na prestação aparece "usar" para preencher o desconto')}
+        ${campo('Período', `<input type="text" class="ft-in" data-ft-f="periodo" data-ft-k="f-per" value="${esc(c.periodo)}">`)}</div>`,
         principal: botao('Criar vale', 'ok-vale', null, 'primary ft-grande') });
+    }
+    if (F.tipo === 'editarVale') {
+      const v = st.vales.find(x => x.id === F.id); if (!v) return '';
+      if (c.cod === undefined) { c.cod = v.cod; c.obs = v.obs || ''; c.periodo = v.periodo || ''; c.parcela = v.parcela ? num(v.parcela) : ''; }
+      return folhaHtml({ titulo: `Editar dados · vale ${v.cod}`, corpo: `<div class="ft-lin"><span>Gerente</span><b>${esc((N.gerente(v.gerenteId) || {}).nome || v.gerenteId)}</b></div>
+        <div class="ft-campos">${campo('Código', `<input type="text" class="ft-in" data-ft-f="cod" data-ft-k="f-cod" value="${esc(c.cod)}">`)}${campo('Período', `<input type="text" class="ft-in" data-ft-f="periodo" data-ft-k="f-per" value="${esc(c.periodo)}">`)}</div>
+        ${campo('Como vai pagar', `<input type="text" class="ft-in" data-ft-f="obs" data-ft-k="f-obs" value="${esc(c.obs)}" placeholder="ex.: 100 por semana">`)}
+        ${campo('Parcela por semana', `<input type="text" inputmode="decimal" class="ft-in num" data-ft-f="parcela" data-ft-k="f-parcela" value="${esc(c.parcela)}" placeholder="opcional">`, 'só sugere o desconto na prestação ("usar"); nada é descontado sozinho')}
+        <small class="muted">O valor do vale e o gerente não mudam aqui. Cada mudança fica no histórico do vale.</small>`,
+        principal: botao('Salvar', 'ok-editar-vale', null, 'primary ft-grande') });
     }
     if (F.tipo === 'quitar') {
       const v = st.vales.find(x => x.id === F.id); if (!v) return '';
@@ -1188,6 +1515,21 @@
       return folhaHtml({ titulo: `Corrigir vale ${v.cod}`, corpo: `${campo('Valor do vale', `<input type="text" inputmode="decimal" class="ft-in num grande" data-ft-f="valor" data-ft-k="f-valor" value="${esc(c.valor)}">`)}
         ${campo('Como vai pagar', `<input type="text" class="ft-in" data-ft-f="obs" data-ft-k="f-obs" value="${esc(c.obs || '')}">`)}<small class="muted">Só dá para corrigir enquanto o vale não teve nenhum desconto baixado.</small>`,
         principal: botao('Salvar', 'ok-corrigir-vale', null, 'primary ft-grande') });
+    }
+    if (F.tipo === 'corrigirValorVale') {
+      if (!temCorrVale()) return folhaHtml({ titulo: 'Corrigir valor do vale', corpo: `<p>${MSG_ATUALIZAR}</p>` });
+      // vale que já teve desconto: o que foi pago fica; só o valor total (e o saldo junto) muda
+      const v = st.vales.find(x => x.id === F.id); if (!v) return '';
+      if (c.valor === undefined) { c.valor = num(v.valor); c.motivo = ''; }
+      const ag = N.descontoAgendado(v.id);
+      return folhaHtml({ titulo: `Corrigir valor · vale ${v.cod}`, corpo: `<div class="ft-bloco"><div class="ft-lin"><span>Valor do vale hoje</span><b>${brl(v.valor)}</b></div>
+          <div class="ft-lin"><span>Já pago</span><b>${brl(v.valor - v.saldo)}</b></div><div class="ft-lin"><span>Falta</span><b>${brl(v.saldo)}</b></div></div>
+        ${ag.map(a => `<div class="ft-alerta">Há desconto de ${brl(a.valor)} marcado na prestação desta semana de ${esc((N.gerente(a.gid) || {}).nome || a.gid)}: ele continua e baixa do saldo novo ao fechar a semana.</div>`).join('')}
+        ${campo('Valor total novo', `<input type="text" inputmode="decimal" class="ft-in num grande" data-ft-f="valor" data-ft-k="f-valor" value="${esc(c.valor)}">`)}
+        ${campo('Motivo', `<input type="text" class="ft-in" data-ft-f="motivo" data-ft-k="f-motivo" value="${esc(c.motivo || '')}" placeholder="ex.: digitado 1.000 em vez de 10.000">`, 'obrigatório · fica no histórico do vale')}
+        <div class="ft-frase" data-ft-frase>${fraseCorrecaoVale(v.id, c)}</div>
+        <small class="muted">O que já foi pago continua pago. Nada é descontado agora: o desconto de cada semana continua sendo escolhido na prestação do gerente.</small>`,
+        principal: botao('Salvar correção', 'ok-corrigir-valor-vale', null, 'primary ft-grande') });
     }
     if (F.tipo === 'excluirVale') {
       const v = st.vales.find(x => x.id === F.id); if (!v) return '';
@@ -1227,15 +1569,18 @@
       const emAberto = st.avulsos.filter(a => a.tipo === 'saida' && a.pago === false);
       const and = N.pagamentosEmAndamento(), ag = and.filter(x => x.status === 'pendente' && !x.aprovadoAguardando), rc = and.filter(x => x.status === 'recusado');
       const semCx = N.recebimentosSemCaixa(), estP = estornosPendentes();
+      // cada item leva aonde se resolve (fecha a folha antes); nenhum link lança dinheiro novo
+      const ir = (txt, a, v) => ` <button type="button" class="ft-link ft-ir" data-ft-a="${a}"${v ? ` data-ft-v="${v}"` : ''}>${txt}</button>`;
+      const caixa = podeEditar() ? ir('tentar de novo ›', 'fech-ir', 'caixa') : '';
       return folhaHtml({ titulo: `Fechar semana ${N.rotuloSemana()}`, corpo: `<ul class="ft-lista-conf">
           ${!domingoPassou ? '<li class="neg">O domingo desta semana ainda não passou.</li>' : ''}
-          ${semEnvio ? `<li class="neg">${semEnvio} ${semEnvio === 1 ? 'prestação não teve' : 'prestações não tiveram'} a imagem enviada</li>` : ''}
-          ${semCx.length ? `<li class="neg">${semCx.length} recebimento(s) ainda não confirmado(s) no caixa (${brl(semCx.reduce((t, x) => t + x.valor, 0))}): a semana nova só começa depois que o caixa confirmar</li>` : ''}
-          ${estP.length ? `<li class="neg">${estP.length} recebimento(s) desfeito(s) com o estorno ainda não confirmado no caixa (${brl(estP.reduce((t, x) => t + x.valor, 0))}): use "tentar de novo" antes de fechar (com a semana fechada o recebimento não sai da prestação)</li>` : ''}
-          ${ag.length ? `<li>${ag.length} pagamento(s) aguardando aprovação no Financeiro (${brl(ag.reduce((t, x) => t + x.valor, 0))}): quando aprovados, entram na semana em que a aprovação chegar</li>` : ''}
-          ${rc.length ? `<li class="neg">${rc.length} pagamento(s) recusado(s) no Financeiro: cancele ou envie de novo</li>` : ''}
-          ${emAberto.length ? `<li>${emAberto.length} pagamento(s) em aberto (${brl(emAberto.reduce((t, a) => t + a.valor, 0))}) continuam em aberto na próxima semana</li>` : ''}
-          <li>${txtAb || 'Nada em aberto'}</li>
+          ${semEnvio ? `<li class="neg">${semEnvio} ${semEnvio === 1 ? 'prestação não teve' : 'prestações não tiveram'} a imagem enviada${ir('enviar ›', 'fech-ir', 'enviar')}</li>` : ''}
+          ${semCx.length ? `<li class="neg">${semCx.length} recebimento(s) ainda não confirmado(s) no caixa (${brl(semCx.reduce((t, x) => t + x.valor, 0))}): a semana nova só começa depois que o caixa confirmar${caixa}</li>` : ''}
+          ${estP.length ? `<li class="neg">${estP.length} recebimento(s) desfeito(s) com o estorno ainda não confirmado no caixa (${brl(estP.reduce((t, x) => t + x.valor, 0))}): use "tentar de novo" antes de fechar (com a semana fechada o recebimento não sai da prestação)${caixa}</li>` : ''}
+          ${ag.length ? `<li>${ag.length} pagamento(s) aguardando aprovação no Financeiro (${brl(ag.reduce((t, x) => t + x.valor, 0))}): quando aprovados, entram na semana em que a aprovação chegar${ir('ver ›', 'ir-pagamentos')}</li>` : ''}
+          ${rc.length ? `<li class="neg">${rc.length} pagamento(s) recusado(s) no Financeiro: cancele ou envie de novo${ir('ver ›', 'ir-pagamentos')}</li>` : ''}
+          ${emAberto.length ? `<li>${emAberto.length} pagamento(s) em aberto (${brl(emAberto.reduce((t, a) => t + a.valor, 0))}) continuam em aberto na próxima semana${ir('ver ›', 'ir-pagamentos')}</li>` : ''}
+          <li>${txtAb ? txtAb + ir('ver em aberto ›', 'fech-ir', 'aberto') : 'Nada em aberto'}</li>
           ${st.gerentes.some(g => N.saiNaProxima(g)) ? `<li>Saem a partir da próxima semana: ${st.gerentes.filter(g => N.saiNaProxima(g)).map(g => esc(g.nome)).join(', ')} (o saldo fica guardado)</li>` : ''}
           <li>${vales.length ? `${vales.length} desconto(s) de vale baixado(s) (${brl(vales.reduce((t, [, v]) => t + v, 0))})` : 'Nenhum desconto de vale'}</li>
           ${dividas.map(x => `<li>${esc(x.nome)} guarda ${brl(x.sociedade.dividaNova)} de dívida</li>`).join('')}
@@ -1266,23 +1611,343 @@
     const backup = st.lanc[gid] ? JSON.stringify(st.lanc[gid]) : null, seq = st.seq;
     let r;
     try {
-      if (c.tipo === 'avulsa') r = N.addDespesaAvulsa(gid, c.nome || 'despesa', c.valor, c.abate);
+      if (c.tipo === 'avulsa') r = N.addDespesasAvulsas(itensDasLinhas(gid, c));
       else if (c.tipo === 'semanaPassada') r = N.setCampo(gid, 'semanaPassada', c.valor);
       else r = N.somarCampo(gid, c.tipo, c.valor);
       const cob = r && r.ok ? N.cobrancaDe(N.calcular(), gid) : null;
-      return r && r.erro ? { erro: r.erro } : { total: cob ? cob.total : null };
+      return r && r.erro ? { erro: r.erro } : { total: cob ? cob.total : null, n: r && r.n, soma: r && r.total };
     } finally {
       if (backup) st.lanc[gid] = JSON.parse(backup); else delete st.lanc[gid];
       st.seq = seq;
     }
   }
   function fraseAjuste(gid, c) {
-    if (!String(c.valor ?? '').trim()) return '<span class="muted">Digite o valor.</span>';
+    const av = c.tipo === 'avulsa';
+    if (av ? !linhasPreenchidas(c).length : !comSinal(c.valor, false)) return `<span class="muted">${av ? 'Digite a descrição e o valor.' : 'Digite o valor.'}</span>`;
     const antes = (N.cobrancaDe(N.calcular(), gid) || {}).total || 0;
     const r = simularAjuste(gid, c);
     if (r.erro) return `<span class="neg">${esc(r.erro)}</span>`;
     if (r.total === null || r.total === undefined) return '';
-    return `Fica: ${valorTexto(r.total)} <small class="muted">(antes: ${antes > 0 ? 'gerente paga' : antes < 0 ? 'empresa paga' : 'zerado'} ${num(Math.abs(antes))})</small>`;
+    const qtd = av && r.n > 1 ? `<b>${r.n} despesas · ${brl(r.soma)}</b><br>` : '';
+    const ja = av ? linhasPreenchidas(c).filter(l => N.despesaJaLancada(gid, l.nome, lerValor(l.valor))).length : 0;
+    const marcadas = k => (av ? (c.linhas || []).map((l, i) => (l && l[k] && linhaDespPreenchida(l) ? i + 1 : 0)).filter(Boolean) : []);
+    const qual = ns => (ns.length === 1 ? 'da linha ' + ns[0] : 'das linhas ' + ns.join(', '));
+    const conf = marcadas('confira'), fora = marcadas('fora');
+    const aviso = (ja ? `<br><span class="ft-ambar">${ja === 1 ? '1 despesa igual já está' : ja + ' despesas iguais já estão'} nesta semana (mesma descrição e valor): confira para não lançar duas vezes.</span>` : '')
+      + (conf.length ? `<br><span class="ft-ambar">Confira o valor ${qual(conf)}: a linha colada tinha outros números.</span>` : '')
+      + (fora.length ? `<br><span class="ft-ambar">A data ${qual(fora)} na planilha está fora desta semana: confira.</span>` : '');
+    return `${qtd}Fica: ${valorTexto(r.total)} <small class="muted">(antes: ${antes > 0 ? 'gerente paga' : antes < 0 ? 'empresa paga' : 'zerado'} ${num(Math.abs(antes))})</small>${aviso}`;
+  }
+  // "Fica:" da folha de corrigir despesa avulsa (simula no estado e desfaz, sem gravar nada)
+  function fraseEditarDesp(gid, idDesp, c) {
+    if (!String(c.valor ?? '').trim()) return '<span class="muted">Digite o valor.</span>';
+    const antes = (N.cobrancaDe(N.calcular(), gid) || {}).total || 0;
+    const backup = st.lanc[gid] ? JSON.stringify(st.lanc[gid]) : null;
+    let r, total = null;
+    try {
+      r = N.editarDespesaAvulsa(gid, idDesp, { nome: c.desc, valor: c.valor, abate: c.abate });
+      if (r && r.ok) total = (N.cobrancaDe(N.calcular(), gid) || {}).total;
+    } finally { if (backup) st.lanc[gid] = JSON.parse(backup); else delete st.lanc[gid]; }
+    if (r && r.erro) return `<span class="neg">${esc(r.erro)}</span>`;
+    if (total === null || total === undefined) return '';
+    return `Fica: ${valorTexto(total)} <small class="muted">(antes: ${antes > 0 ? 'gerente paga' : antes < 0 ? 'empresa paga' : 'zerado'} ${num(Math.abs(antes))})</small>`;
+  }
+  function fraseDaFolha() {
+    const F = ui.folha; if (!F) return '';
+    if (F.tipo === 'baixa') return fraseBaixa(N.calcular().cobs.find(x => x.id === F.id), F.campos.valor);
+    if (F.tipo === 'ajuste') return fraseAjuste(F.id, F.campos);
+    if (F.tipo === 'editarDesp') return fraseEditarDesp(F.id, F.visao, F.campos);
+    if (F.tipo === 'corrigirLogin') return fraseCorrigirLogin(F);
+    if (F.tipo === 'corrigirValorVale') return fraseCorrecaoVale(F.id, F.campos);
+    return '';
+  }
+  // "Já pago: X · saldo passa de Y para Z" da folha de corrigir o valor do vale (só calcula, não grava)
+  function fraseCorrecaoVale(id, c) {
+    if (!temCorrVale()) return '';
+    if (!String(c.valor ?? '').trim()) return '<span class="muted">Digite o valor total novo.</span>';
+    const r = N.contaCorrecaoVale(id, c.valor);
+    if (r.erro) return `<span class="neg">${esc(r.erro)}</span>`;
+    return `Já pago: ${brl(r.pago)} · saldo passa de ${brl(r.saldoAntes)} para ${brl(r.saldoNovo)}`
+      + (r.valorNovo === r.valorAntes ? ' <small class="muted">(valor igual ao atual)</small>' : '')
+      + (!r.saldoNovo ? '<br><span class="ft-ambar">O saldo vai a zero: o vale fica quitado.</span>' : '');
+  }
+  // ---- "Receber vários": marcar quem pagou e lançar cada recebimento pelo mesmo caminho do "Receber"
+  const paraReceberVarios = calc => calc.cobs.filter(c => c.baixa.status !== 'pago' && c.baixa.resta > 0);
+  function rvSelecionados(c) {
+    const ids = (c.ordem || []).filter(id => c.rv[id] && c.rv[id].on && !c.feito[id]);
+    const total = ids.reduce((t, id) => { const v = lerValor(c.rv[id].valor); return t + (Number.isNaN(v) || v <= 0 ? 0 : v); }, 0);
+    return { ids, total };
+  }
+  const rotuloRv = c => { const s = rvSelecionados(c); return s.ids.length ? `Lançar ${s.ids.length === 1 ? '1 recebimento' : s.ids.length + ' recebimentos'} · ${brl(s.total)}` : 'Marque quem pagou'; };
+  function folhaReceberVarios(calc, c) {
+    if (!c.rv) {                                   // a lista é montada uma vez, ao abrir (nada marcado)
+      c.rv = {}; c.ordem = []; c.feito = {};
+      for (const cob of paraReceberVarios(calc)) {
+        c.ordem.push(cob.id);
+        c.rv[cob.id] = { on: false, valor: num(cob.baixa.resta), conta: lembrada(cob.id, 'entrada') || st.contas[0] || '' };
+      }
+    }
+    const opcoes = atual => st.contas.map(x => `<option value="${esc(x)}" ${x === atual ? 'selected' : ''}>${esc(x)}</option>`).join('');
+    const linhas = c.ordem.map(id => {
+      const cob = calc.cobs.find(x => x.id === id), it = c.rv[id], f = c.feito[id], nome = esc(MAI(cob ? cob.nome : nomeCob(id)));
+      if (f) {                                     // já lançado aqui: mostra como ficou no caixa
+        const b = (st.baixas[id] || []).find(x => mesmo(x.id, f.baixaId));
+        const res = !b ? '<span class="muted">desfeito</span>'
+          : `${chipCaixa(b)}${b.caixa && b.caixa !== 'ok' && !b.estorno ? ` <button type="button" class="ft-link" data-ft-a="caixa-de-novo" data-ft-id="${esc(id)}" data-ft-v="${esc(b.id)}">tentar de novo</button>` : ''}`;
+        return `<div class="ft-rv-lin feito"><span class="ft-rv-nome">✓ ${nome}</span><span class="ft-rv-res"><b>${b ? num(b.valor) : ''}</b> ${b ? esc(b.conta || '') : ''} ${res}</span></div>`;
+      }
+      if (!cob || !paraReceberVarios(calc).some(x => x.id === id)) return `<div class="ft-rv-lin feito"><span class="ft-rv-nome">${nome}</span><span class="ft-rv-res muted">já está pago</span></div>`;
+      return `<div class="ft-rv-lin ${it.on ? 'on' : ''}">
+        <label class="ft-rv-nome"><input type="checkbox" data-ft-f="rv.on.${esc(id)}" data-ft-k="rv-on-${esc(id)}" ${it.on ? 'checked' : ''}> <span>${nome} <small class="muted">falta ${num(cob.baixa.resta)}</small></span></label>
+        <input type="text" inputmode="decimal" class="ft-in num" data-ft-f="rv.valor.${esc(id)}" data-ft-k="rv-v-${esc(id)}" value="${esc(it.valor)}" aria-label="valor recebido de ${nome}">
+        <select class="ft-in" data-ft-f="rv.conta.${esc(id)}" data-ft-k="rv-c-${esc(id)}" aria-label="conta">${opcoes(it.conta)}</select></div>`;
+    }).join('') || '<div class="ft-nada">Ninguém para receber nesta semana.</div>';
+    const algumFeito = Object.keys(c.feito).length;
+    return folhaHtml({ titulo: 'Receber vários', largura: 'media', corpo: `
+      <small class="muted">Marque quem pagou, confira o valor e a conta. Cada recebimento entra direto no caixa (Financeiro), um de cada vez, como no "Receber".</small>
+      ${st.contas.length ? '' : '<span class="neg ft-pequeno">Cadastre as contas em Cadastro Futebol › Configurações.</span>'}
+      ${c.ordem.length ? campoData(c, 'Data (a mesma para todos os marcados)') : ''}
+      <div class="ft-rv">${linhas}</div>`,
+      principal: (algumFeito ? botao('Fechar', 'fechar-folha') + ' ' : '') + `<button type="button" class="btn primary ft-grande" data-ft-a="ok-receber-varios" data-ft-k="rv-botao">${esc(rotuloRv(c))}</button>` });
+  }
+  // ---- despesas avulsas: várias linhas no "+ Ajuste" do gerente
+  const linhaDespVazia = () => ({ nome: '', valor: '', abate: false });
+  const linhaDespPreenchida = l => !!(l && (String(l.nome ?? '').trim() || String(l.valor ?? '').trim()));
+  const linhasPreenchidas = c => (c.linhas || []).filter(linhaDespPreenchida);
+  function itensDasLinhas(gid, c) {
+    const cheias = (c.linhas || []).map((l, i) => ({ l, i })).filter(x => linhaDespPreenchida(x.l));
+    return cheias.map(({ l, i }) => ({ gid, nome: l.nome, valor: l.valor, abate: !!l.abate, linha: cheias.length > 1 ? i + 1 : undefined }));
+  }
+  function linhasDespHtml(c, s) {
+    const semBase = (s || {}).base === 'liquido';
+    const lin = c.linhas.map((l, i) => `<div class="ft-desp ft-desp-lin"><span class="ft-desp-n">${i + 1}</span>
+        <input type="text" class="ft-in" data-ft-f="l.${i}.nome" data-ft-k="f-ln${i}" value="${esc(l.nome)}" placeholder="descrição (ex.: aluguel)" aria-label="descrição da despesa ${i + 1}">
+        <input type="text" inputmode="decimal" class="ft-in num" data-ft-f="l.${i}.valor" data-ft-k="f-lv${i}" value="${esc(l.valor)}" placeholder="0,00" aria-label="valor da despesa ${i + 1}">
+        ${semBase ? '' : `<label class="ft-check ft-pequeno"><input type="checkbox" data-ft-f="l.${i}.abate" data-ft-k="f-la${i}" ${l.abate ? 'checked' : ''}> desconta da base</label>`}
+        ${c.linhas.length > 1 ? `<button type="button" class="ft-link ft-desp-x" data-ft-a="desp-lin-rm" data-ft-v="${i}" aria-label="tirar a linha ${i + 1}">✕</button>` : ''}</div>`).join('');
+    return `<div class="ft-desp-lista">${lin}</div>
+      <div class="ft-desp-mais">${botao('+ outra despesa', 'desp-lin-add', null, 'btn-sm')}
+        <button type="button" class="ft-link" data-ft-a="folha" data-ft-v="despesas-planilha">Importar planilha (vários gerentes)</button></div>
+      <small class="muted">Dica: copie as linhas na planilha (descrição e valor) e cole na caixa de descrição: cada linha vira uma despesa.${semBase ? ' Este gerente ganha direto no líquido: as despesas não descontam da base.' : ''}</small>`;
+  }
+  // Colou várias linhas do Excel numa caixa da despesa: cada linha vira uma despesa
+  function colarLinhasDesp(i, texto) {
+    const c = ui.folha.campos, gid = ui.folha.id;
+    const r = N.lerPlanilhaDespesas(N.util.linhasDeTexto(texto, { vazias: true }), { gerenteFixo: gid });
+    const outros = r.linhas.filter(l => l.outroGerente);
+    // "Total ..." com o nome do gerente (a importação mostra desmarcada): no bloco fica de fora, junto com as de total
+    const totais = r.ignoradas + r.linhas.filter(l => !l.outroGerente && l.pareceTotal).length;
+    const doBloco = r.linhas.filter(l => !l.outroGerente && !l.pareceTotal);
+    const novas = doBloco.map(l => ({ nome: l.nome || '', valor: l.valorCent !== null ? num(l.valorCent) : (l.valorTexto || ''), abate: !!l.abate, confira: !!l.confiraValor, fora: !!l.foraSemana }));
+    if (!novas.length) { toast(outros.length ? 'Essas linhas são de outros gerentes: use "Importar planilha (vários gerentes)".' : 'Não achei despesas no que foi colado.'); return; }
+    const atual = c.linhas || [];
+    const antes = atual.slice(0, i), depois = atual.slice(i + 1).filter(linhaDespPreenchida);
+    const manter = linhaDespPreenchida(atual[i]) ? [atual[i]] : [];
+    c.linhas = antes.concat(manter, novas, depois);
+    const ja = doBloco.filter(l => l.jaExiste).length;
+    const conf = doBloco.filter(l => l.confiraValor).length;
+    const fora = doBloco.filter(l => l.foraSemana).length;
+    toast(`${novas.length === 1 ? '1 despesa colada' : novas.length + ' despesas coladas'}${conf ? ` · ${conf === 1 ? '1 linha tem' : conf + ' linhas têm'} outros números: confira o valor` : ''}${fora ? ` · ${fora === 1 ? '1 tem data' : fora + ' têm data'} fora desta semana: confira` : ''}${outros.length ? ` · ${outros.length} de outros gerentes ficaram de fora` : ''}${totais ? ` · ${totais === 1 ? '1 linha de total ficou' : totais + ' linhas de total ficaram'} de fora` : ''}${ja ? ` · ${ja === 1 ? '1 já está' : ja + ' já estão'} nesta semana: confira` : ''}.`);
+    render();
+  }
+
+  // ---- importar despesas de uma planilha (Excel / CSV / colado): vários gerentes de uma vez
+  const gidPlan = l => l.gidEscolhido !== undefined ? l.gidEscolhido : l.gid;
+  const dupPlan = l => !!(gidPlan(l) && !l.erro && N.despesaJaLancada(gidPlan(l), l.nome, l.valorCent));
+  const entraPlan = l => !l.erro && !!gidPlan(l) && !!N.gerente(gidPlan(l)) && (l.incluir !== undefined ? l.incluir : !dupPlan(l) && !l.foraSemana && !l.pareceTotal);
+  const abatePlan = l => !!l.abate && ((N.gerente(gidPlan(l)) || {}).supervisor || {}).base !== 'liquido';
+  function notaPlan(l) {
+    if (l.erro) return `<span class="neg">${esc(l.erro)}</span>`;
+    const g = gidPlan(l);
+    if (!g) return `<span class="ft-ambar">${l.ambiguo ? 'mais de um gerente com esse nome: escolha' : l.gerenteTexto ? 'gerente não encontrado: escolha' : 'sem gerente: escolha'}</span>`;
+    const partes = [];
+    if (l.confiraValor) partes.push('<span class="ft-ambar">confira o valor: a linha tem outros números</span>');
+    if (l.pareceTotal) partes.push('<span class="ft-ambar">parece linha de total: marque se for despesa</span>');
+    if (l.foraSemana) { const a = Number(st.semana.ini.slice(0, 4)), dt = s => Math.abs(new Date(s) - new Date(st.semana.ini)), perto = [a - 1, a, a + 1].map(x => x + l.data.slice(4)).sort((x, y) => dt(x) - dt(y))[0];
+      partes.push(`<span class="ft-ambar">data ${esc(l.data.slice(8, 10) + '/' + l.data.slice(5, 7) + (perto === l.data ? '' : '/' + l.data.slice(0, 4)))}: fora desta semana</span>`); }
+    if (dupPlan(l)) partes.push(`<span class="ft-ambar">${N.qualJaLancada(g, l.nome, l.valorCent) === 'fixa' ? 'já está nas despesas fixas do cadastro' : 'já lançada nesta semana'}</span>`);
+    if (l.gidEscolhido === undefined && l.como === 'parecido') partes.push('<span class="ft-ambar">confira o gerente</span>');
+    if (l.gidEscolhido === undefined && l.como === 'login') partes.push('pelo login');
+    if (l.gidEscolhido === undefined && l.como === 'cima') partes.push('gerente da linha de cima');
+    return partes.join(' · ');
+  }
+  function folhaDespPlanilha(c) {
+    const P = c.plan;
+    if (!P) {
+      return folhaHtml({ titulo: 'Importar despesas da semana', largura: 'media', corpo: `
+        <p>Escolha a planilha do Excel (<b>.xlsx</b> ou <b>.csv</b>) ou cole as linhas copiadas da planilha. Antes de adicionar, aparece a lista para conferir.</p>
+        <div class="ft-imp-colunas">Colunas: <b>GERENTE</b> · <b>DESCRIÇÃO</b> · <b>VALOR</b> · <span class="muted">DESCONTA DA BASE (opcional: SIM ou NÃO)</span></div>
+        <div class="ft-desp-mais">${botao('📥 Escolher planilha', 'plan-escolher', null, 'primary')}${botao('Baixar modelo', 'plan-modelo', null, 'ghost')}</div>
+        ${campo('ou cole aqui as linhas copiadas do Excel', `<textarea class="ft-in ft-colar" rows="5" data-ft-f="colar" data-ft-k="f-colar" placeholder="RONALDO GE&#9;Aluguel&#9;535,00">${esc(c.colar || '')}</textarea>`)}`,
+        principal: botao('Conferir as linhas coladas', 'plan-ler-colado', null, 'primary ft-grande') });
+    }
+    const gs = N.ativos().slice().sort((a, b) => a.nome.localeCompare(b.nome, 'pt-BR'));
+    const entram = P.linhas.filter(entraPlan), total = entram.reduce((t, l) => t + l.valorCent, 0);
+    const semGer = P.linhas.filter(l => !l.erro && !gidPlan(l)).length, comErro = P.linhas.filter(l => l.erro).length;
+    const linhas = P.linhas.map((l, i) => {
+      const g = gidPlan(l), dentro = entraPlan(l), semBase = ((N.gerente(g) || {}).supervisor || {}).base === 'liquido';
+      const opc = (l.ambiguo && !g ? gs.filter(x => l.ambiguo.includes(x.id)).concat(gs.filter(x => !l.ambiguo.includes(x.id))) : gs);
+      return `<div class="ft-imp ${l.erro ? 'erro' : dentro ? '' : 'fora'}">
+        <label class="ft-imp-inc" title="adicionar esta linha"><input type="checkbox" data-ft-f="pi.${i}" data-ft-k="pi${i}" ${dentro ? 'checked' : ''} ${l.erro || !g ? 'disabled' : ''} aria-label="adicionar a linha ${l.n}"></label>
+        <span class="ft-imp-n">${l.n}</span>
+        <div class="ft-imp-ger"><select class="ft-in" data-ft-f="pg.${i}" data-ft-k="pg${i}" ${l.erro ? 'disabled' : ''} aria-label="gerente da linha ${l.n}"><option value="">${l.gerenteTexto ? esc(l.gerenteTexto) + ' → escolha…' : 'Escolha o gerente…'}</option>${opc.map(x => `<option value="${esc(x.id)}" ${g === x.id ? 'selected' : ''}>${esc(x.nome)}</option>`).join('')}</select></div>
+        <div class="ft-imp-desc">${esc(l.nome || '—')}</div>
+        <div class="ft-imp-val">${l.valorCent !== null ? num(l.valorCent) : esc(l.valorTexto || '—')}</div>
+        ${semBase ? '<span class="ft-imp-ab ft-pequeno muted" title="ganha direto no líquido: despesa não desconta da base">não desconta</span>' : `<label class="ft-check ft-pequeno ft-imp-ab"><input type="checkbox" data-ft-f="pa.${i}" data-ft-k="pa${i}" ${abatePlan(l) ? 'checked' : ''} ${l.erro ? 'disabled' : ''}> desconta</label>`}
+        <div class="ft-imp-nota">${notaPlan(l)}</div></div>`;
+    }).join('');
+    const avisos = [
+      semGer && `<div class="ft-faixa ambar">${semGer === 1 ? '1 linha sem gerente' : semGer + ' linhas sem gerente'}: escolha na lista.</div>`,
+      comErro && `<div class="ft-faixa erro">${comErro === 1 ? '1 linha com problema fica' : comErro + ' linhas com problema ficam'} de fora. Corrija na planilha e importe de novo, ou lance no "+ Ajuste" do gerente.</div>`,
+      P.cortadas && `<div class="ft-faixa ambar">A planilha passa de 500 linhas: só as 500 primeiras foram lidas.</div>`,
+    ].filter(Boolean).join('');
+    const abas = c.abas || [];
+    const seletorAba = abas.length > 1 ? `<div class="ft-imp-aba">${campo(`Esta planilha tem ${abas.length} abas. Aba lida:`, `<select class="ft-in" data-ft-f="paba" data-ft-k="paba" aria-label="aba da planilha">${abas.map((x, i) => `<option value="${i}" ${x.nome === P.aba ? 'selected' : ''}>${esc(x.nome)}</option>`).join('')}</select>`)}</div>` : '';
+    return folhaHtml({ titulo: 'Importar despesas da semana', largura: 'relatorio', corpo: `
+      ${seletorAba}<div class="ft-pequeno muted">${esc(P.origem)}${P.aba ? ` · aba ${esc(P.aba)}` : ''} · ${P.linhas.length === 1 ? '1 linha' : P.linhas.length + ' linhas'}${P.ignoradas ? ` · ${P.ignoradas} de total ignorada(s)` : ''}${P.ocultas ? ` · ${P.ocultas === 1 ? '1 linha oculta no Excel ficou' : P.ocultas + ' linhas ocultas no Excel ficaram'} de fora` : ''}</div>
+      <div class="ft-faixa ${entram.length ? 'ok' : 'ambar'}"><b>${entram.length === 1 ? '1 despesa' : entram.length + ' despesas'} para adicionar · ${brl(total)}</b></div>${avisos}
+      <div class="ft-imp-lista"><div class="ft-imp ft-imp-cab"><span></span><span>#</span><span>GERENTE</span><span>DESCRIÇÃO</span><span>VALOR</span><span>BASE</span><span></span></div>${linhas}</div>`,
+      principal: botao('Trocar planilha', 'plan-trocar', null, 'ghost') + botao(entram.length ? `Adicionar ${entram.length === 1 ? '1 despesa' : entram.length + ' despesas'}` : 'Nada marcado', 'ok-desp-planilha', null, 'primary ft-grande') });
+  }
+  function montarPlanoDesp(linhas, origem, aba, primeiraLinha, ocultas, colunasOcultas) {
+    if (!ui.folha || ui.folha.tipo !== 'despesas-planilha') return;
+    const r = N.lerPlanilhaDespesas(linhas, { primeiraLinha, ocultas, colunasOcultas });
+    if (!r.linhas.length) {
+      toast(ocultas && ocultas.size ? `As despesas ${aba ? `da aba "${aba}"` : 'dessa planilha'} estão ocultas no Excel (filtro). Mostre as linhas e importe de novo.`
+        : `Não achei despesas ${aba ? `na aba "${aba}"` : 'nessa planilha'}. Confira as colunas: GERENTE, DESCRIÇÃO e VALOR.`);
+      if (!(aba && ui.folha.campos.abas)) return;      // várias abas: fica na prévia (vazia) para escolher outra
+    }
+    ui.folha.campos.plan = Object.assign(r, { origem, aba, ocultas: ocultas ? ocultas.size : 0 });
+    render();
+  }
+  // Ordem para abrir uma pasta com várias abas: aba de despesas com uma data desta semana no nome
+  // ("DESPESAS 14-12") → aba de despesas → aba com data desta semana → as outras, na ordem da pasta
+  function ordemAbas(abas) {
+    const dias = new Set();
+    for (let i = 0, d = new Date(st.semana.ini + 'T12:00:00Z'); i < 7; i++, d.setUTCDate(d.getUTCDate() + 1)) dias.add(d.getUTCDate() + '/' + (d.getUTCMonth() + 1));
+    const datas = n => [...String(n).matchAll(/(^|\D)(\d{1,2})(?=\D{1,3}(\d{1,2})(?!\d))/g)].map(m => Number(m[2]) + '/' + Number(m[3]));
+    const temDia = n => datas(n).some(d => dias.has(d));
+    const desp = n => /DESP/i.test(n);
+    const nivel = a => (desp(a.nome) ? (temDia(a.nome) ? 0 : 1) : temDia(a.nome) ? 2 : 3);
+    const o = abas.map((a, i) => i).sort((x, y) => nivel(abas[x]) - nivel(abas[y]) || x - y);
+    // há aba com data desta semana: as abas com data de OUTRA semana não abrem sozinhas
+    o.outra = new Set(o.some(i => temDia(abas[i].nome)) ? o.filter(i => datas(abas[i].nome).length && !temDia(abas[i].nome)) : []);
+    return o;
+  }
+  function escolherPlanilha() {
+    garantirCamadas();
+    try { C.planilha.value = ''; } catch (_) { /* nada */ }
+    C.planilha.click();
+  }
+  // texto do CSV: UTF-8; se não for (Excel salva em ANSI), Windows-1252
+  async function textoDoArquivo(file) {
+    const buf = await file.arrayBuffer();
+    try { return new TextDecoder('utf-8', { fatal: true }).decode(buf); } catch (_) { return new TextDecoder('windows-1252').decode(buf); }
+  }
+  async function lerPlanilhaArquivo(file) {
+    if (!file || !N || !podeEditar() || st.fechada || !ui.folha || ui.folha.tipo !== 'despesas-planilha') return;
+    // leitura que termina depois de fechar / reabrir a folha, de outro arquivo ou de linhas coladas: não vale mais
+    const folha = ui.folha, vez = folha.leitura = (folha.leitura || 0) + 1;
+    const mudou = () => ui.folha !== folha || folha.leitura !== vez;
+    const nome = String(file.name || 'planilha');
+    if (file.size > 5 * 1024 * 1024) return toast('Planilha muito grande (máximo 5 MB).');
+    let linhas = null, aba = '', primeira = 1;
+    try {
+      if (/\.(csv|txt)$/i.test(nome)) linhas = N.util.linhasDeTexto(await textoDoArquivo(file), { vazias: true });      // CSV: lê aqui (vírgula decimal)
+      else {
+        const X = window.XLSX;
+        if (!X || typeof X.read !== 'function' || !X.utils) return toast('O leitor de Excel não carregou. Recarregue a página ou cole as linhas copiadas da planilha.');
+        const wb = X.read(new Uint8Array(await file.arrayBuffer()), { type: 'array', cellDates: true, cellStyles: true });
+        const nomes = wb.SheetNames || [];
+        const info = ((wb.Workbook || {}).Sheets) || [];
+        const lidas = [];
+        nomes.forEach((n, idx) => {
+          const ws = wb.Sheets[n];
+          const rows = ws ? X.utils.sheet_to_json(ws, { header: 1, raw: true, defval: '', blankrows: true }) : [];
+          if (!rows.some(r => (r || []).some(c => String(c ?? '').trim() !== ''))) return;
+          let ini = 1, c0 = 0;
+          try { const rg = X.utils.decode_range(ws['!ref']); ini = rg.s.r + 1; c0 = rg.s.c; } catch (_) { ini = 1; }
+          // colunas ocultas no Excel: o núcleo prefere a coluna visível do mesmo tipo
+          const colunasOcultas = new Set();
+          (ws['!cols'] || []).forEach((c, k) => { if (c && c.hidden && k >= c0) colunasOcultas.add(k - c0); });
+          // linhas ocultas / filtradas no Excel: o núcleo deixa de fora (e usa o gerente delas para as linhas de baixo)
+          const props = ws['!rows'] || [];
+          const ocultas = new Set();
+          rows.forEach((r, i) => { const pr = props[ini - 1 + i]; if (pr && pr.hidden && (r || []).some(c => String(c ?? '').trim() !== '')) ocultas.add(i); });
+          lidas.push({ nome: n, linhas: rows, primeira: ini, ocultas, colunasOcultas, escondida: !!(info[idx] && info[idx].Hidden) });
+        });
+        const abas = lidas.some(a => !a.escondida) ? lidas.filter(a => !a.escondida) : lidas;   // abas escondidas só se não houver outra
+        if (mudou()) return;                                                                         // fechou / mudou enquanto lia
+        if (abas.length) {
+          // a primeira aba (na ordem acima) que tem alguma despesa; nenhuma tem → a primeira, com a escolha de aba
+          const ordem = ordemAbas(abas);
+          const a = abas[ordem.find(i => !ordem.outra.has(i) && N.lerPlanilhaDespesas(abas[i].linhas, { primeiraLinha: abas[i].primeira, ocultas: abas[i].ocultas, colunasOcultas: abas[i].colunasOcultas }).linhas.length) ?? ordem.find(i => !ordem.outra.has(i)) ?? ordem[0]];
+          ui.folha.campos.abas = abas.length > 1 ? abas : null;
+          return montarPlanoDesp(a.linhas, nome, nomes.length > 1 ? a.nome : '', a.primeira, a.ocultas, a.colunasOcultas);
+        }
+      }
+    } catch (e) { console.error('[Futebol] planilha', e); return toast('Não consegui ler essa planilha. Use .xlsx ou .csv.'); }
+    if (mudou()) return;
+    if (!linhas || !linhas.length) return toast('A planilha está vazia.');
+    ui.folha.campos.abas = null;
+    montarPlanoDesp(linhas, nome, aba, primeira);
+  }
+  function baixarModeloDespesas() {
+    const ex = 'NOME DO GERENTE';
+    const linhas = [['GERENTE', 'DESCRIÇÃO', 'VALOR', 'DESCONTA DA BASE'], [ex, 'Aluguel', 535, 'NÃO'], [ex, 'Ajuda de custo', 100, 'SIM']];
+    const X = window.XLSX;
+    try {
+      if (X && X.utils && typeof X.writeFile === 'function') {
+        const ws = X.utils.aoa_to_sheet(linhas);
+        ws['!cols'] = [{ wch: 30 }, { wch: 30 }, { wch: 12 }, { wch: 18 }];
+        const wb = X.utils.book_new();
+        X.utils.book_append_sheet(wb, ws, 'DESPESAS');
+        X.writeFile(wb, 'modelo-despesas-futebol.xlsx');
+        return;
+      }
+    } catch (e) { console.error('[Futebol] modelo', e); }
+    const cel = v => { const t = typeof v === 'number' ? num(v * 100) : String(v); return /[;"\n]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t; };
+    baixarBlob(new Blob(['\ufeff' + linhas.map(l => l.map(cel).join(';')).join('\r\n')], { type: 'text/csv;charset=utf-8' }), 'modelo-despesas-futebol.csv');
+  }
+  // ---- "Corrigir login" (✎ de um login lido do PDF): venda e líquido por cima do que foi lido
+  function folhaCorrigirLogin(F, c) {
+    if (!temCorrPdf()) return folhaHtml({ titulo: 'Corrigir login', corpo: `<p>${MSG_ATUALIZAR}</p>` });
+    const x = N.loginPdf(F.id, F.visao || '');
+    if (!x) return folhaHtml({ titulo: 'Corrigir login', corpo: '<p>Esse login não está no PDF desta semana. Só dá para corrigir um login que veio no PDF.</p>' });
+    if (c.prod === undefined) { c.prod = num(x.atual.producao); c.liq = num(x.atual.liquido); }
+    const edita = podeEditar() && !st.fechada && !x.repetido, mob = mobile();
+    const dis = edita ? '' : ' disabled';
+    const inLiq = `<input type="text" inputmode="decimal" class="ft-in num grande" data-ft-f="liq" data-ft-k="f-liq" value="${esc(c.liq)}" placeholder="0,00"${dis}>`;
+    const corpo = `<div class="ft-lin"><span>Bloco <b>${esc(x.bloco)}</b> · login <b>${esc(x.login || '(sem nome)')}</b></span>${x.corrigido ? MARCA_CORRIGIDO : ''}</div>
+      <div class="ft-lin menor"><span>Lido do PDF</span><b>${vendaLiq(x.lido.producao, x.lido.liquido)}</b></div>
+      ${st.fechada ? '<div class="ft-alerta">Semana fechada: reabra a semana para corrigir.</div>' : ''}
+      ${x.repetido ? '<div class="ft-alerta">Esse login aparece mais de uma vez neste bloco do PDF: não dá para corrigir só um deles.</div>' : ''}
+      <div class="ft-campos ft-campos-login">
+        ${campo('Venda (produção / Entradas)', `<input type="text" inputmode="decimal" class="ft-in num grande" data-ft-f="prod" data-ft-k="f-prod" value="${esc(c.prod)}" placeholder="0,00"${dis}>`, 'Não pode ser negativa.')}
+        ${campo('Líquido (Saldo Colaborador)', mob && edita
+          ? `<span class="ft-in-sinal">${inLiq}<button type="button" class="ft-chip ft-sinal-bt" data-ft-a="sinal-liq" aria-label="trocar o sinal do líquido">±</button></span>` : inLiq,
+          mob && edita ? 'Pode ser negativo: toque em ± para trocar o sinal.' : 'Pode ser negativo (com −).')}
+      </div>
+      <small class="muted">O total do site (TOTAL BANCA) não muda: ele continua sendo a conferência. Trocar o PDF apaga as correções.</small>
+      <div class="ft-frase" data-ft-frase>${fraseCorrigirLogin(F)}</div>`;
+    const principal = edita ? botao('Salvar', 'ok-corrigir-login', null, 'primary ft-grande') + (x.corrigido ? ' ' + botao('Voltar ao lido', 'voltar-lido', { id: x.bloco, v: x.login }) : '') : '';
+    return folhaHtml({ titulo: 'Corrigir login', corpo, principal });
+  }
+  // "lido do PDF: X → fica: Y" e o que muda nas prestações e na conferência (simula no núcleo, sem gravar nada)
+  function fraseCorrigirLogin(F) {
+    if (!temCorrPdf()) return '';
+    const c = F.campos || {}, x = N.loginPdf(F.id, F.visao || '');
+    if (!x) return '';
+    const r = N.simularCorrecaoPdf(x.bloco, x.login, c.prod, c.liq);
+    if (r.erro) return `<span class="neg">${esc(r.erro)}</span>`;
+    const igual = r.depois.producao === r.atual.producao && r.depois.liquido === r.atual.liquido;
+    const lido = r.depois.producao === r.lido.producao && r.depois.liquido === r.lido.liquido;
+    let t = `Lido do PDF: ${vendaLiq(r.lido.producao, r.lido.liquido)} → fica: <b>${vendaLiq(r.depois.producao, r.depois.liquido)}</b>${lido && x.corrigido ? ' <small class="muted">(volta ao lido)</small>' : ''}`;
+    if (igual) return t + '<br><span class="muted">Sem mudança.</span>';
+    for (const cb of r.cobs) t += `<br>${esc(cb.nome)}: ${valorTexto(cb.antes)} → ${valorTexto(cb.depois)}`;
+    if (r.semDono) t += '<br><span class="ft-ambar">Esse login não está em nenhuma prestação: muda só a conferência do PDF.</span>';
+    if (r.info) t += `<br>PDF: ${r.info.confere ? '<span class="pos">✓ confere com o total do site</span>' : `<span class="neg">✗ diferença de ${brl(r.info.diferenca)} com o total do site</span>`}`;
+    return t;
   }
   function folhaPdf() {
     const i = st.pdfInfo, pode = podeEditar();
@@ -1290,10 +1955,28 @@
     const meta = st.pdfMeta || {};
     const avisos = (meta.avisos || []).map(a => (typeof a === 'string' ? a : (a && (a.msg || a.texto || a.mensagem)) || JSON.stringify(a)));
     const sec = (tit, itens) => itens.length ? `<div class="ft-bloco-tit">${tit}</div>${itens.join('')}` : '';
+    const conf = conferirPdf();
+    const corr = temCorrPdf(), edita = pode && !st.fechada && corr;
+    // aviso da leitura que fala de um login ("Não consegui ler ... de "X" no bloco "Y"") → ✎ desse login
+    const loginDoAviso = a => {
+      const m = /de "([^"]*)" no bloco "([^"]*)"/.exec(a) || /O login "([^"]*)" aparece depois do TOTAL GERENTE no bloco "([^"]*)"/.exec(a);
+      const s = m ? null : /^Uma linha no bloco "([^"]*)" está sem nome de login/.exec(a);
+      return !corr ? null : m ? N.loginPdf(m[2], m[1]) : s ? N.loginPdf(s[1], '') : null;
+    };
+    const acaoAviso = x => (!x || x.repetido ? '' : `<span class="ft-lin-acoes">${x.corrigido ? MARCA_CORRIGIDO : ''}${edita ? lapisLogin(x) : ''}</span>`);
+    const cors = corr ? N.correcoesPdf() : [];
+    const linhaCorrigida = x => `<div class="ft-lin menor"><span>${esc(x.bloco)}: ${esc(x.login || '(sem nome)')} · fica <b>${vendaLiq(x.atual.producao, x.atual.liquido)}</b></span>${edita ? `<span class="ft-lin-acoes">${lapisLogin(x)}</span>` : ''}</div>${lidoLogin(x, edita)}`;
+    const nLogins = Object.values(st.pdf || {}).reduce((t, ls) => t + (ls || []).length, 0);
+    const listaLogins = () => Object.entries(st.pdf || {}).filter(([, ls]) => (ls || []).length).map(([b, ls]) => `<div class="ft-bloco-tit">${esc(b)}</div>${ls.map(l => {
+      const x = (corr && N.loginPdf(b, l.login)) || { bloco: b, login: l.login, atual: { producao: l.producao || 0, liquido: l.liquido }, corrigido: false, repetido: false };
+      return `<div class="ft-lin menor"><span>${esc(x.login || '(sem nome)')} <small>venda ${num(x.atual.producao)}</small>${x.corrigido ? ' ' + MARCA_CORRIGIDO : ''}${x.repetido ? ' <small>(repetido no bloco)</small>' : ''}</span><span class="ft-lin-acoes"><b>${num(x.atual.liquido)}</b>${edita && !x.repetido ? lapisLogin(x) : ''}</span></div>`;
+    }).join('')}`).join('');
     const corpo = `<div class="ft-pequeno muted">${esc(meta.nome || 'PDF do site')}${meta.gerado ? ` · gerado ${esc(meta.gerado)}` : ''}${meta.arquivo ? ` · ${esc(meta.arquivo)}` : ''} · ${i.blocos} blocos</div>
+      ${conf.length ? `<div class="ft-alerta">${conf.map(x => '⚠ ' + esc(x.texto)).join('<br>')}${pdfConferido() ? ' <b>(conferido)</b>' : '<br><small>Confira se é o PDF desta semana. Se estiver certo, toque em "Conferi, continuar".</small>'}</div>` : ''}
       <div class="ft-lin"><span>Soma das prestações</span><b>${num(i.somaAtribuida)}</b></div>
       <div class="ft-lin"><span>Total do site</span><b>${num(i.total)} ${i.confere ? '<span class="pos">✓ confere</span>' : `<span class="neg">✗ diferença ${num(i.diferenca)}</span>`}</b></div>
-      ${sec('⚠ Avisos da leitura do PDF', avisos.map(a => `<div class="ft-lin menor"><span>${esc(a)}</span></div>`))}
+      ${sec(`✎ Corrigidos à mão (${cors.length})`, cors.map(linhaCorrigida))}${cors.length ? '<small class="muted">O total do site não muda: ele continua sendo a conferência.</small>' : ''}
+      ${sec('⚠ Avisos da leitura do PDF', avisos.map(a => `<div class="ft-lin menor"><span>${esc(a)}</span>${acaoAviso(loginDoAviso(a))}</div>`))}
       ${pode && i.novos.length ? `<button type="button" class="ft-faixa ambar" data-ft-a="folha" data-ft-v="novos">⚠ ${i.novos.length} vendedor(es) novo(s) sem cadastro <span class="ft-link">resolver ›</span></button>`
         : pode && i.semCadastro.some(b => b.ignorado) ? `<button type="button" class="ft-faixa cinza" data-ft-a="folha" data-ft-v="novos">${i.semCadastro.filter(b => b.ignorado).length} vendedor(es) do PDF ignorado(s) <span class="ft-link">ver / voltar a perguntar ›</span></button>` : ''}
       ${sec('⚠ Logins com movimento fora das prestações', i.naoAtribuidos.filter(x => !blocoNovo(i, x.bloco)).map(x => `<div class="ft-lin menor"><span>${esc(x.bloco)}: ${esc(x.login)} · ${num(x.liquido)} <small>${esc(x.motivo)}</small></span>${(x.gerenteIds || []).map(id => botao(`Abrir ${nomeCurto(id)}`, 'abrir-ger', { id }, 'btn-sm')).join(' ')}</div>`))}
@@ -1301,8 +1984,9 @@
       ${sec('⚠ Login novo, com movimento', i.loginsNovos.map(x => `<div class="ft-lin menor"><span>${esc(x.gerente)}: ${esc(x.login)} · ${num(x.liquido)}</span>${pode ? botao('Definir %', 'definir-pct', { id: x.gerenteId, v: x.login }, 'btn-sm') : ''}</div>`))}
       <details class="ft-pequeno"><summary>${i.mapeados.length} blocos reconhecidos · ${i.semCadastro.length} sem cadastro</summary>
         ${i.mapeados.map(m => `<div>${esc(m.bloco)} → ${esc(m.gerentes.join(', ') || '—')}${m.inativos.length ? ` <small class="muted">(inativo: ${esc(m.inativos.join(', '))})</small>` : ''}</div>`).join('')}
-        ${i.semCadastro.map(b => `<div class="muted">${esc(b.bloco)} → sem cadastro${b.ignorado ? ' (ignorado)' : ''}${b.mov ? ` · ${num(b.liquido)}` : ' (zerado)'}</div>`).join('')}</details>`;
-    const principal = (!i.confere && !pdfConferido() && !st.fechada ? botao('Conferi, continuar', 'conferi', null, 'primary') + ' ' : '') + (st.fechada || !pode ? '' : botao('Trocar PDF', 'importar', null, 'ghost'));
+        ${i.semCadastro.map(b => `<div class="muted">${esc(b.bloco)} → sem cadastro${b.ignorado ? ' (ignorado)' : ''}${b.mov ? ` · ${num(b.liquido)}` : ' (zerado)'}</div>`).join('')}</details>
+      ${nLogins ? `<div class="ft-pdf-lidos"><button type="button" class="ft-link" data-ft-a="ver-logins">${ui.verLogins ? '▾' : '▸'} valores lidos de cada login (${nLogins})${edita ? ' · ✎ para corrigir' : ''}</button>${ui.verLogins ? listaLogins() : ''}</div>` : ''}`;
+    const principal = ((!i.confere || conf.length) && !pdfConferido() && !st.fechada ? botao('Conferi, continuar', 'conferi', null, 'primary') + ' ' : '') + (st.fechada || !pode ? '' : botao('Trocar PDF', 'importar', null, 'ghost'));
     return folhaHtml({ titulo: 'PDF da semana', corpo, principal, largura: 'media' });
   }
 
@@ -1331,6 +2015,10 @@
       negativoNovo: F.negativoNovo, devendoBsx: F.devendoBsx,
     });
   }
+  // o navegador deste aparelho compartilha um arquivo PDF? (só pergunta; não compartilha nada)
+  function compartilhaPdf() {
+    try { return !!(navigator.canShare && window.File && navigator.canShare({ files: [new window.File([''], 'relatorio.pdf', { type: 'application/pdf' })] })); } catch (_) { return false; }
+  }
   function pdfRelatorio(id, hist) {
     const R = window.FutebolRelatorios;
     if (!R) throw new Error('O gerador de PDF não carregou. Recarregue a página.');
@@ -1345,6 +2033,66 @@
   }
 
   // ================================================================ IMAGEM / ÁREA DE TRANSFERÊNCIA
+  // ---- PNG pronto antes do toque (cache por chave + assinatura da imagem)
+  // Com a gaveta aberta, as imagens da cobrança viram PNG (toBlob, uma de cada vez, sem travar a tela).
+  // No toque em "Enviar no WhatsApp" o compartilhar abre na hora com esses arquivos (o Safari do iPhone só
+  // aceita dentro do toque). Sem PNG pronto, ou se a prestação mudou, segue o caminho de antes.
+  const zerar = cv => { try { if (cv) { cv.width = 0; cv.height = 0; } } catch (_) { /* canvas já solto */ } };
+  function zerarCanvas(el) { if (el && el.querySelectorAll) try { el.querySelectorAll('canvas[data-ft-img]').forEach(zerar); } catch (_) { /* sem canvas */ } }
+  function soltarPng(key) {
+    const e = pngs.get(key); pngs.delete(key);
+    if (e && e.url) try { URL.revokeObjectURL(e.url); } catch (_) { /* já solta */ }
+  }
+  const pngPronto = (calc, key) => { const e = pngs.get(key); return e && e.blob && e.sig === assinatura(calc, key) ? e : null; };
+  // imagens que interessam agora: a ampliada e as da cobrança aberta (primeiro as que vão para o destino da aba)
+  function chavesAbertas(calc) {
+    const out = [];
+    if (ui.folha && ui.folha.tipo === 'imagem' && ui.folha.id) out.push(String(ui.folha.id));
+    const cob = ui.gaveta && ui.gaveta.tipo === 'cob' ? calc.cobs.find(c => c.id === ui.gaveta.id) : null;
+    if (cob) {
+      const imgs = imagensDe(cob), aba = imgs.includes(ui.gaveta.aba) ? ui.gaveta.aba : imgs[0], dest = destinoImg(cob, aba);
+      for (const k of imgs.filter(x => destinoImg(cob, x) === dest).concat(imgs)) if (!out.includes(k)) out.push(k);
+    }
+    return out;
+  }
+  let pngTimer = null;
+  function agendarPngs(ms = 250) {
+    if (pngTimer || !N || app.fase !== 'pronto') return;
+    if (!pngs.size && !(ui.gaveta && ui.gaveta.tipo === 'cob') && !(ui.folha && ui.folha.tipo === 'imagem')) return;
+    pngTimer = setTimeout(() => { pngTimer = null; prepararPng(); }, ms);
+  }
+  // faz UMA imagem por vez; quando ela fica pronta, agenda a próxima
+  function prepararPng() {
+    if (!N || app.fase !== 'pronto') return;
+    const aberta = (ui.gaveta && ui.gaveta.tipo === 'cob') || (ui.folha && ui.folha.tipo === 'imagem');
+    if (!aberta || !algumaVisivel()) { for (const k of [...pngs.keys()]) soltarPng(k); return; }
+    if (typeof window.desenharImagemFutebol !== 'function') return;
+    const calc = N.calcular(), quero = chavesAbertas(calc);
+    for (const k of [...pngs.keys()]) if (!quero.includes(k)) soltarPng(k);
+    for (const k of quero) {
+      const sig = assinatura(calc, k), e = pngs.get(k);
+      if (e && e.sig === sig) continue;                // pronto ou sendo feito
+      if (e) soltarPng(k);
+      const p = partesImg(k), info = N.infoImagem(calc, p.id, p.visao, agora());
+      if (!info) continue;
+      const novo = { sig, blob: null, url: null };
+      let cv = null;
+      pngs.set(k, novo);
+      try {
+        cv = window.desenharImagemFutebol(info);
+        cv.toBlob(b => {
+          zerar(cv);
+          if (pngs.get(k) !== novo) return;            // a prestação mudou enquanto o PNG era feito
+          if (!b) { pngs.delete(k); return; }
+          novo.blob = b;
+          if (ui.folha && ui.folha.tipo === 'imagem' && ui.folha.id === k) agendar();   // a imagem ampliada vira <img>
+          agendarPngs(60);
+        }, 'image/png');
+      } catch (err) { zerar(cv); pngs.delete(k); console.error('[Futebol] imagem', err); }
+      return;
+    }
+  }
+  const arquivoPng = (key, blob) => new window.File([blob], nomeArquivo(key), { type: 'image/png' });
   function canvasDe(key) {
     const p = partesImg(key), info = N.infoImagem(N.calcular(), p.id, p.visao, agora());
     if (!info || typeof window.desenharImagemFutebol !== 'function') return null;
@@ -1358,19 +2106,44 @@
     document.body.appendChild(a); a.click();
     setTimeout(() => { URL.revokeObjectURL(a.href); if (a.parentNode) a.parentNode.removeChild(a); }, 4000);
   }
-  function baixar(key) { const cv = canvasDe(key); if (!cv) return toast('Imagem não disponível.'); cv.toBlob(b => baixarBlob(b, nomeArquivo(key)), 'image/png'); }
-  function copiarImagem(key) {
-    const cv = canvasDe(key);
-    if (!cv) { toast('Imagem não disponível.'); return Promise.resolve(false); }
-    return new Promise(res => cv.toBlob(async b => {
-      try { await navigator.clipboard.write([new window.ClipboardItem({ 'image/png': b })]); toast('Imagem copiada. Cole no WhatsApp.'); res(true); }
-      catch (e) { baixar(key); toast('Este navegador não deixou copiar a imagem; baixei o PNG.'); res(true); }
-    }, 'image/png'));
+  function baixar(key) {
+    const e = pngPronto(N.calcular(), key);
+    if (e) return baixarBlob(e.blob, nomeArquivo(key));
+    const cv = canvasDe(key); if (!cv) return toast('Imagem não disponível.');
+    cv.toBlob(b => { zerar(cv); baixarBlob(b, nomeArquivo(key)); }, 'image/png');
   }
-  async function copiarTexto(t) {
-    try { await navigator.clipboard.writeText(t); toast('Mensagem copiada.'); }
+  // PNG da imagem: o pronto (cache) ou feito agora (promessa)
+  function promessaPng(key) {
+    const e = pngPronto(N.calcular(), key);
+    if (e) return Promise.resolve(e.blob);
+    const cv = canvasDe(key);
+    if (!cv) return null;
+    return new Promise((res, rej) => {
+      try { cv.toBlob(b => { zerar(cv); if (b) res(b); else rej(new Error('Imagem não disponível.')); }, 'image/png'); } catch (err) { zerar(cv); rej(err); }
+    });
+  }
+  // A cópia é pedida JÁ no toque, com a promessa do PNG (é o jeito que o Safari aceita).
+  // Navegador que não aceita a promessa: tenta de novo com o PNG pronto. Não deu: baixa o PNG (como antes).
+  function copiarImagem(key) {
+    const e = pngPronto(N.calcular(), key), promessa = e ? Promise.resolve(e.blob) : promessaPng(key);
+    if (!promessa) { toast('Imagem não disponível.'); return Promise.resolve(false); }
+    const escrever = png => navigator.clipboard.write([new window.ClipboardItem({ 'image/png': png })]);
+    const copiou = () => { toast('Imagem copiada. Cole no WhatsApp.'); return true; };
+    let w;
+    try { w = escrever(e ? e.blob : promessa); } catch (err) { w = Promise.reject(err); }
+    return Promise.resolve(w).then(copiou, async () => {
+      try { await escrever(await promessa); return copiou(); }
+      catch (err) { baixar(key); toast('Este navegador não deixou copiar a imagem; baixei o PNG.'); return true; }
+    });
+  }
+  async function copiarTexto(t, okMsg) {
+    try { await navigator.clipboard.writeText(t); toast(okMsg || 'Mensagem copiada.'); }
     catch (e) { toast('Não deu para copiar aqui. Mensagem: ' + t.replace(/\n/g, ' ')); }
   }
+  // mensagem do envio com {nome} de quem recebe e {semana}; lembrete com {falta} (calculado agora) e {semana}
+  const mensagemPara = dest => N.mensagemWhatsApp({ nome: dest ? nomeDe(dest) : undefined, semana: N.rotuloSemana() });
+  const destinoCob = cob => (cob.tipo === 'rede' ? cob.responsavel : cob.id);
+  const lembretePara = cob => N.lembreteWhatsApp({ nome: nomeDe(destinoCob(cob)), falta: brl(Math.abs(cob.baixa.resta)), semana: N.rotuloSemana() });
   function proximaAEnviar(apos) {
     const calc = N.calcular(), lst = calc.cobs.filter(c => naoEnviada(calc, c));
     const i = calc.cobs.findIndex(c => c.id === apos);
@@ -1385,10 +2158,13 @@
       ui.gaveta = { tipo: 'cob', id: cobId, aba: chaves[0] }; salvar(); render();
     };
     if (!cob) { ui.gaveta = null; render(); return; }
+    // celular: faixa fixa "X enviada · desfazer" até a próxima ação (a pessoa ainda está no WhatsApp);
+    // computador: o aviso com desfazer de sempre
+    const aviso = msg => { if (mobile()) { fecharToast(); ui.enviada = { msg, fn: desfazer }; } else toastAcao(msg, 'desfazer', desfazer); };
     const falta = imagensDe(cob).find(k => envioImg(calc, k) !== 'ok');
-    if (falta) { ui.gaveta.aba = falta; toastAcao(`Enviada ✓ · agora: ${semTags(rotuloImg(cob, falta))}`, 'desfazer', desfazer); render(); return; }
+    if (falta) { ui.gaveta.aba = falta; aviso(`Enviada ✓ · agora: ${semTags(rotuloImg(cob, falta))}`); render(); return; }
     const prox = proximaAEnviar(cobId);
-    toastAcao(`${cob.nome} enviada ✓${prox ? '' : ' · todas as prestações enviadas'}`, 'desfazer', desfazer);
+    aviso(`${cob.nome} enviada ✓${prox ? '' : ' · todas as prestações enviadas'}`);
     ui.gaveta = prox ? { tipo: 'cob', id: prox.id } : null;
     render();
   }
@@ -1420,11 +2196,26 @@
     }
     if (k === 'escalonado') { g.supervisor.escalonado = v; if (v) { g.supervisor.pctComFaixa = g.supervisor.pctComFaixa ?? 5; g.supervisor.pctSemFaixa = g.supervisor.pctSemFaixa ?? 15; } agendar(); return; }
     if (k === '_soAlguns') { if (v) g.loginsPdf = []; else delete g.loginsPdf; agendar(); return; }
-    if (t === 'lpdf') { const set = new Set(g.loginsPdf || []); if (el.checked) set.add(el.value); else set.delete(el.value); g.loginsPdf = [...set]; agendar(); return; }
-    if (k === 'blocoPdf') { g.blocoPdf = v; delete g.loginsPdf; agendar(); return; }
+    if (t === 'lpdf') { const outros = (g.loginsPdf || []).filter(x => !mesmoNome(x, el.value)); g.loginsPdf = el.checked ? outros.concat([el.value]) : outros; agendar(); return; }
+    if (t === 'novoLpdf') { if (addLoginPdfRascunho(v)) el.value = ''; agendar(); return; }   // limpa: o "+ login" logo depois não lê de novo
+    if (k === 'blocoPdf') {
+      // digitado: usa a grafia do PDF quando bate (sem diferença de maiúsculas); só zera os logins escolhidos se trocou de bloco
+      const nv = String(v || '').trim(), doPdf = blocosPdf().find(b => mesmoNome(b, nv)), novo = doPdf || nv;
+      if (!mesmoNome(novo, g.blocoPdf)) delete g.loginsPdf;
+      g.blocoPdf = novo; agendar(); return;
+    }
     if (k === '_redeId') { g._redeId = v; if (!v) g._redePct = 0; agendar(); return; }
     setPath(g, k, v);
     agendar();
+  }
+  // "+ login" da lista "usar só alguns logins": só entra em loginsPdf do rascunho (vale ao Salvar)
+  function addLoginPdfRascunho(texto) {
+    const g = ui.rascunho && ui.rascunho.g, n = String(texto || '').trim();
+    if (!g || !n) return false;
+    g.loginsPdf = g.loginsPdf || [];
+    if (g.loginsPdf.some(x => mesmoNome(x, n))) { toast(`${n} já está na lista.`); return false; }
+    g.loginsPdf.push(n);
+    return true;
   }
   function salvarGerente() {
     const g = clone(ui.rascunho.g), novo = !!ui.rascunho.novo;
@@ -1445,6 +2236,11 @@
     const v = ui.gaveta && ui.gaveta.volta;
     ui.rascunho = null; ui.rascRede = null; ui.rascFaixa = null;
     ui.gaveta = v ? v.gaveta : null; ui.folha = v ? v.folha : null;
+    // voltou para a gaveta da rede (abriu a ficha de um membro): mostra a rede como está gravada agora
+    if (ui.gaveta && ui.gaveta.tipo === 'rede') {
+      const r0 = st.redes.find(x => x.id === ui.gaveta.id);
+      if (r0) { const r = clone(r0); ui.rascRede = { r, orig: JSON.stringify(r), novo: false, divida: st.dividas[r.id] || 0, dividaMudou: false }; } else ui.gaveta = null;
+    }
   }
   function gavetaSuja() {
     const ativo = document.activeElement;
@@ -1457,20 +2253,61 @@
     voltarDaGaveta();
     return true;
   }
+  // Folha com algo digitado: o ✕, o Esc, o fundo (no computador) e o voltar do celular perguntam antes.
+  // Só conta o que foi digitado ou colado (escolher numa lista ou marcar uma caixa não conta).
+  function marcarFolhaSuja(e) {
+    const el = e && e.target;
+    if (!ui.folha || !el || !el.dataset || el.dataset.ftF === undefined) return;
+    const tag = String(el.tagName || '').toUpperCase(), tipo = String(el.type || '').toLowerCase();
+    if (tag === 'SELECT' || tipo === 'checkbox' || tipo === 'radio') return;
+    ui.folha.sujo = true;
+  }
+  function fecharFolha() {
+    if (!ui.folha) return true;
+    if (ui.folha.sujo && !window.confirm('Descartar o que foi digitado?')) return false;
+    ui.folha = ui.folha.volta || null;        // aberta por cima de outra folha ("Corrigir login" da folha do PDF): volta para ela
+    return true;
+  }
   function abrirCadastroPorCima(id, secao) {
     const volta = (ui.gaveta && ui.gaveta.tipo !== 'ger') || ui.folha ? { gaveta: ui.gaveta, folha: ui.folha } : null;
     abrirGerente(id, secao);
     ui.gaveta.volta = volta; ui.folha = null;
   }
+  // ficha aberta (deste gerente) com alteração ainda não salva?
+  const fichaSuja = gid => !!(ui.rascunho && ui.gaveta && ui.gaveta.tipo === 'ger' && (!gid || ui.rascunho.g.id === gid) && JSON.stringify(ui.rascunho.g) !== ui.rascunho.orig);
+  // mudou o gerente direto no núcleo: a ficha aberta dele volta a mostrar o que está gravado
+  function refazerFicha(gid) {
+    if (!ui.gaveta || ui.gaveta.tipo !== 'ger' || !ui.rascunho || ui.rascunho.g.id !== gid) return;
+    const volta = ui.gaveta.volta, sec = ui.gaveta.secao; abrirGerente(gid, sec); ui.gaveta.volta = volta;
+  }
+  // "desfazer" do aviso: o botão do aviso não passa pelas checagens do aoClicar
+  function podeMexerAgora() {
+    if (!N || app.fase !== 'pronto') return false;
+    if (!podeEditar()) { toast(app.empresaMudou ? MSG_EMPRESA : 'Você só tem permissão para ver a Prestação Futebol.'); return false; }
+    if (app.ocupado) { toast('Aguarde: terminando de lançar no Financeiro…'); return false; }
+    return true;
+  }
+  // o gerente já tem recebimento (ou pagamento aguardando) ou imagem enviada nesta semana?
+  function recebeuOuEnviou(gid) {
+    const r = N.redeDe(gid), cobId = r ? r.id : gid;
+    return {
+      rec: (st.baixas[cobId] || []).length > 0 || (st.pendentes[cobId] || []).some(p => p.status === 'pendente'),
+      env: Object.keys(st.enviadas).some(k => st.enviadas[k] && (k.split('|')[0] === gid || (r && k === r.id + '|rede'))),
+    };
+  }
 
   // ================================================================ GRAVAÇÃO NO BANCO
   // salvar(): espera 400 ms (junta cliques seguidos) e grava uma de cada vez.
   // app.mudancas conta as mudanças; app.gravadoAte diz até qual delas o banco já tem (para "gravar antes").
+  // Com a aba no fundo (o celular foi para o WhatsApp) grava na hora: o celular pode fechar a aba antes dos 400 ms.
+  const abaNoFundo = () => typeof document.visibilityState === 'string' && document.visibilityState === 'hidden';
   function salvar(motivo) {
     if (!N || app.fase !== 'pronto') return;
     app.sujo = true; app.mudancas++; app.motivo = motivo || 'usuario';
     if (app.timer) clearTimeout(app.timer);
-    app.timer = setTimeout(() => { app.timer = null; executarSalvar(); }, SALVAR_MS);
+    app.timer = null;
+    if (abaNoFundo()) executarSalvar().catch(() => {});
+    else app.timer = setTimeout(() => { app.timer = null; executarSalvar(); }, SALVAR_MS);
     pintarStatus();
   }
   // Grava já. Devolve (promessa) true quando o banco ficou com o estado da tela, inclusive esta mudança.
@@ -1779,9 +2616,11 @@
       if (!alvo) return { ok: false, motivo: 'nada' };
       // 2) caixa
       const descricao = alvo.tipo === 'baixa' ? descricaoLanc(nome) : `Entrada avulsa futebol ${N.rotuloSemana()} · ${nome}`;
+      // data do recebimento escolhida na folha (a mesma em toda tentativa); recebimento antigo, sem data: hoje
+      const data = ehDia(alvo.obj.data) ? alvo.obj.data : hoje();
       geradosSemTentar.delete(codigo); emVoo.add(codigo);
       let r;
-      try { r = await chamar('lancarRecebimento', { gerenteNome: nome, valorCent: valor, conta, data: hoje(), descricao, codigo }); }
+      try { r = await chamar('lancarRecebimento', { gerenteNome: nome, valorCent: valor, conta, data, descricao, codigo }); }
       finally { emVoo.delete(codigo); }
       const final = (r && r.ok && r.codigo) || codigo;
       // (o banco pode ter trocado o código se ele já era de outro lançamento: guarda pelo pedido e pelo final)
@@ -1795,7 +2634,7 @@
       }
       if (r && r.ok) {
         marcarRec(atual, { codigo: final, status: 'ok', transactionId: r.transactionId });
-        audit('fut_recebimento_lancado', Object.assign(atual.tipo === 'baixa' ? { gerente: nome } : { descricao: nome, avulso: true }, { valor: valor / 100, conta, codigo: final, semana: st.semana.ini }));
+        audit('fut_recebimento_lancado', Object.assign(atual.tipo === 'baixa' ? { gerente: nome } : { descricao: nome, avulso: true }, { valor: valor / 100, conta, codigo: final, data, semana: st.semana.ini }));
         await gravarJa();
         return { ok: true };
       }
@@ -1887,6 +2726,68 @@
   function acharPend(cobId, pid, codigo) {
     const l = (st && st.pendentes && st.pendentes[cobId]) || [];
     return (codigo && l.find(x => x.codigo === codigo)) || l.find(x => mesmo(x.id, pid)) || null;
+  }
+  // Cancela no Financeiro e tira da fila daqui ("cancelar" e "corrigir"). true = saiu da fila.
+  async function cancelarPendente(cobId, it, okMsg) {
+    let saiu = false;
+    await comTrava(async () => {
+      const cod = it.codigo || null;
+      if ((await cancelarNoFinanceiro(cod, { gerente: nomeCob(cobId), valor: it.valor / 100 })) !== 'ok') return;
+      const atual = acharPend(cobId, it.id, cod);
+      if (atual) saiu = resultado(N.removerPendente(cobId, atual.id), okMsg);
+      await gravarJa();
+    });
+    return saiu;
+  }
+  // "Receber vários": um de cada vez, pelo caminho do "Receber" (registrarBaixa + lancarRecebimentoCaixa:
+  // código gravado antes do caixa, o mesmo código no "tentar de novo"). Se um não for para o caixa, para ali.
+  async function receberVarios() {
+    const F = ui.folha; if (!F || F.tipo !== 'receberVarios' || !F.campos.rv) return;
+    const c = F.campos, { ids, total } = rvSelecionados(c);
+    if (!ids.length) return toast('Marque quem pagou.');
+    if (st.fechada) return toast('A semana está fechada.');
+    if (!temGerador() || !temDataRec()) return toast(MSG_ATUALIZAR);
+    lerDataFolha(c);
+    const dr = N.dataRecebimento(c.data);            // uma data para todos: fora do limite, nada é lançado
+    if (!dr || dr.erro) return toast((dr && dr.erro) || 'Data do recebimento inválida.');
+    const calc = N.calcular(), abertos = new Set(paraReceberVarios(calc).map(x => x.id));
+    for (const id of ids) {                        // confere tudo antes de lançar o primeiro
+      const it = c.rv[id], v = lerValor(it.valor), nome = nomeCob(id);
+      if (!abertos.has(id)) return toast(`${nome} já está pago. Desmarque para continuar.`);
+      if (Number.isNaN(v) || v <= 0) return toast(`${nome}: informe um valor maior que zero.`);
+      if (!st.contas.includes(it.conta)) return toast(`${nome}: escolha a conta.`);
+    }
+    const resumo = ids.map(id => `• ${nomeCob(id)}: ${brl(lerValor(c.rv[id].valor))} em ${c.rv[id].conta}`).join('\n');
+    const quando = `Data do recebimento: ${diaBR(dr.data)}/${dr.data.slice(0, 4)}${dr.data === hoje() ? ' (hoje)' : ''}`;
+    if (!window.confirm(`Lançar ${ids.length === 1 ? '1 recebimento' : ids.length + ' recebimentos'} (${brl(total)})?\n\n${quando}\n${resumo}\n\nCada um entra direto no caixa (Financeiro).`)) return;
+    let ok = 0, parou = null;
+    await comTrava(async () => {
+      for (const id of ids) {
+        if (app.empresaMudou) { parou = { id, motivo: 'empresa' }; break; }
+        const it = c.rv[id];
+        // a prestação pode ter mudado durante o laço (aprovação do Financeiro, outra aba): só recebe quem ainda deve
+        if (st.fechada || !paraReceberVarios(N.calcular()).some(x => x.id === id)) { parou = { id, motivo: 'mudou' }; break; }
+        const r = N.registrarBaixa(id, it.valor, it.conta, 'pagamento', dr.data);
+        if (!r || r.erro || !r.baixa) { if (r && r.erro) toast(`${nomeCob(id)}: ${r.erro}`); parou = { id, motivo: 'registrar' }; break; }
+        lembrar(id, 'entrada', it.conta); ui.ultimaConta[id] = it.conta;
+        c.feito[id] = { baixaId: r.baixa.id };
+        render();
+        const x = await lancarRecebimentoCaixa({ tipo: 'baixa', cobId: id, id: r.baixa.id });
+        if (x && x.ok) { ok++; render(); continue; }
+        parou = { id, motivo: (x && x.motivo) || 'caixa' }; break;
+      }
+    });
+    render();
+    if (app.empresaMudou) return;
+    if (!parou) { F.sujo = false; return toast(`Pronto: ${ok === 1 ? '1 recebimento lançado' : ok + ' recebimentos lançados'} no caixa.`); }   // tudo lançado: o Fechar não pergunta "Descartar?"
+    const faltam = ids.filter(id => !c.feito[id]).length, nome = nomeCob(parou.id);
+    const oQue = parou.motivo === 'registrar' ? `${nome} não foi lançado`
+      : parou.motivo === 'mudou' ? `a prestação de ${nome} mudou e ele não está mais em aberto. Confira`
+        : parou.motivo === 'salvar' ? `a prestação não salvou, então ${nome} ainda não foi para o caixa`
+          : parou.motivo === 'perdido' ? 'veja o aviso no topo da tela'
+            : parou.motivo === 'codigo' ? MSG_ATUALIZAR.replace(/\.$/, '')
+              : `${nome} ficou guardado, mas não foi para o caixa (use "tentar de novo")`;
+    toast(`${ok ? `${ok} no caixa. ` : ''}Parei: ${oQue}.${faltam ? ` ${faltam === 1 ? '1 marcado não foi lançado' : faltam + ' marcados não foram lançados'}.` : ''}`);
   }
   // O Financeiro já aprovou este código: aplica aqui com o valor do caixa (sem valor → pergunta ao banco)
   async function aplicarAprovado(codigo, valorCent) {
@@ -2111,16 +3012,19 @@
   }
 
   // ================================================================ PDF DO SITE
+  // Abre o seletor de arquivo no próprio toque (o celular só abre o seletor logo depois de um toque).
+  // "Trocar o PDF desta semana?" é perguntado depois de escolher o arquivo (importarArquivo).
   function escolherPdf() {
     if (!podeEditar() || st.fechada) return;
-    if (st.pdf && !window.confirm('Trocar o PDF desta semana? A leitura atual é substituída (os recebimentos e ajustes continuam).')) return;
     garantirCamadas();
     try { C.arquivo.value = ''; } catch (_) { /* nada */ }
     C.arquivo.click();
   }
   async function importarArquivo(file, jaConfirmou) {
     if (!file || !N || !podeEditar() || st.fechada) return;
-    if (st.pdf && !jaConfirmou && !window.confirm('Trocar o PDF desta semana? A leitura atual é substituída (os recebimentos e ajustes continuam).')) return;
+    const nCor = st.pdf && temCorrPdf() ? N.correcoesPdf().length : 0;
+    const avisoCor = nCor === 1 ? ' A correção feita à mão será apagada.' : nCor > 1 ? ` As ${nCor} correções feitas à mão serão apagadas.` : '';
+    if (st.pdf && !jaConfirmou && !window.confirm('Trocar o PDF desta semana? A leitura atual é substituída (os recebimentos e ajustes continuam).' + avisoCor)) return;
     const P = window.FutebolPdf;
     if (!P || typeof P.lerArquivo !== 'function') return toast('O leitor de PDF não carregou. Recarregue a página.');
     ui.lendoPdf = true; render(); toast('Lendo o PDF…');
@@ -2131,14 +3035,17 @@
     const avisos = (r.avisos || []).slice();
     const meta = Object.assign({}, r.meta || {}, { arquivo: String(file.name || ''), avisos });
     if (!N || !podeEditar() || st.fechada) { render(); return; }      // recarregou / empresa mudou enquanto lia
+    const conferir = conferirDoPdf(r.totalBanca, meta);
+    if (conferir.length) meta.conferir = conferir;
     const x = N.importarPdf(r.pdf, r.totalBanca, meta);
     if (!x || x.erro) { toast((x && x.erro) || 'Não consegui usar o PDF.'); render(); return; }
     ui.pdfConferido = null;
     // saiu das telas do Futebol enquanto lia: nada de folha por cima da outra página
     if (!algumaVisivel()) { toast('PDF lido. Abra a Prestação da semana para conferir.'); salvar(); render(); return; }
     ui.gaveta = null;
-    ui.folha = x.novos.length ? { tipo: 'novos', campos: {} } : (avisos.length || !x.confere ? { tipo: 'pdf', campos: {} } : null);
+    ui.folha = x.novos.length ? { tipo: 'novos', campos: {} } : (avisos.length || conferir.length || !x.confere ? { tipo: 'pdf', campos: {} } : null);
     toast(x.novos.length ? `PDF lido. ${x.novos.length === 1 ? 'Tem 1 vendedor novo' : `Tem ${x.novos.length} vendedores novos`} sem cadastro: confirme.`
+      : conferir.length ? `PDF lido. ⚠ ${conferir[0].texto} Confira antes de enviar.`
       : x.confere ? (avisos.length ? 'PDF lido e confere, mas a leitura tem avisos. Confira.' : 'PDF lido: tudo confere com o total do site.') : 'PDF lido, mas não fecha com o total do site. Confira.');
     salvar();
     render();
@@ -2171,7 +3078,19 @@
     render();
     setTimeout(() => {
       if (mobile() || !C || !C.camada.querySelector) return;
-      const el = C.camada.querySelector('.ft-folha [data-ft-f="valor"], .ft-folha input, .ft-folha select');
+      const el = C.camada.querySelector('.ft-folha [data-ft-f="valor"], .ft-folha input:not(.ft-data), .ft-folha select');   // a data do recebimento não ganha o foco (no "Receber vários" fica na 1ª caixinha)
+      if (el && el.focus) el.focus();
+    }, 0);
+  }
+  // foca um campo da folha depois do próximo desenho (no celular não: o teclado pula)
+  // campo que apareceu no lugar do valor (✎): foca também no celular, como na Semana passada
+  function focarCampo(k) {
+    setTimeout(() => { const x = C && C.camada.querySelector ? C.camada.querySelector(`[data-ft-k="${cssEsc(k)}"]`) : null; if (x && x.focus) { x.focus(); if (x.select) x.select(); } }, 0);
+  }
+  function focarDepois(sel) {
+    setTimeout(() => {
+      if (mobile() || !C || !C.camada.querySelector) return;
+      const el = C.camada.querySelector(sel);
       if (el && el.focus) el.focus();
     }, 0);
   }
@@ -2181,6 +3100,30 @@
     if (typeof window.showPage === 'function') window.showPage(TELAS[tela].rota);
     else abrir(tela);
   }
+  // ---- abrir já no lugar certo (Início e links da folha "Fechar semana"): só navegação
+  // A intenção ({ filtro, gaveta: id da cobrança, fechAba, enviarProxima }) fica guardada e só vale quando a
+  // prestação está pronta e na tela pedida (a tela pode estar carregando). Não passa por cima de um
+  // cadastro com alteração não salva. Nunca lança nada (o "Tentar de novo" do caixa fica para o toque da pessoa).
+  const INTENCAO_MS = 30000;
+  let intencao = null;
+  function irCom(tela, it) {
+    const t = TELAS[tela] ? tela : 'semana';
+    intencao = Object.assign({}, it || {}, { tela: t, em: Date.now() });
+    if (ui.tela === t && secaoVisivel(t) && app.fase === 'pronto' && N) { aplicarIntencao(); render(); return; }
+    irPara(t);
+  }
+  function aplicarIntencao() {
+    const it = intencao;
+    if (!it || app.fase !== 'pronto' || !N) return;          // ainda carregando: fica guardada
+    intencao = null;
+    if (it.tela !== ui.tela || Date.now() - it.em > INTENCAO_MS || rascunhoSujo()) return;
+    const proprio = (o, k) => typeof k === 'string' && Object.prototype.hasOwnProperty.call(o, k);   // só chaves de verdade ('__proto__' não)
+    if (proprio(TIPOS_REL, it.fechAba)) ui.fechAba = it.fechAba;
+    if (proprio(PASSA, it.filtro) || it.filtro === 'conferir') { ui.filtro = it.filtro; ui.busca = ''; }
+    let id = it.gaveta ? String(it.gaveta) : '';
+    if (it.enviarProxima) { const p = proximaAEnviar(null); id = p ? p.id : ''; }
+    if (id && N.calcular().cobs.some(c => c.id === id)) { ui.gaveta = { tipo: 'cob', id }; ui.folha = null; ui.menu = null; ui.spEdit = null; ui.ajEdit = null; ui.dvEdit = null; }
+  }
 
   async function aoClicar(e) {
     const el = e.target && e.target.closest ? e.target.closest('[data-ft-a]') : null;
@@ -2188,6 +3131,7 @@
     if (el.disabled) return;
     const a = el.dataset.ftA, id = el.dataset.ftId, v = el.dataset.ftV;
     if (a !== 'menu' && ui.menu) ui.menu = null;
+    if (ui.enviada && a !== 'desfazer-envio') { ui.enviada = null; tirarFaixaEnviada(); }     // a faixa "enviada · desfazer" fica até a próxima ação
     // começo (antes de ter a prestação)
     if (a === 'recarregar-pagina') { recarregarPagina(); return; }
     if (app.fase !== 'pronto' || !N) {
@@ -2201,6 +3145,20 @@
     switch (a) {
       case 'ir': if (ui.gaveta && !fecharGaveta()) return; ui.gaveta = null; ui.folha = null; if (v === ui.tela) break; return irPara(v);
       case 'ir-pagamentos': ui.fechAba = 'pagamentos'; ui.gaveta = null; ui.folha = null; if (ui.tela === 'fechamento') break; return irPara('fechamento');
+      // links da folha "Fechar semana": fecha a folha e leva aonde se resolve. O caixa usa o "Tentar de novo"
+      // de sempre (caixa-todos: mesmas permissões, mesmos códigos); enviar / em aberto vão para a Semana com o filtro.
+      case 'fech-ir': {
+        ui.folha = null;
+        if (v === 'caixa') { render(); return aoClicar({ target: { closest: () => ({ dataset: { ftA: 'caixa-todos' } }) } }); }
+        if (v !== 'enviar' && v !== 'aberto') break;
+        return irCom('semana', v === 'enviar' ? { filtro: 'enviar', enviarProxima: true } : { filtro: 'aberto' });
+      }
+      case 'ir-financeiro':
+        if (!podeFinanceiro()) return toast('Seu usuário não tem acesso ao Financeiro.');
+        if (ui.gaveta && !fecharGaveta()) return;
+        ui.gaveta = null; ui.folha = null; ui.menu = null; render();
+        window.showPage('fin'); return;
+      case 'rel-tipo': if (ui.folha && ui.folha.tipo === 'relatorio' && (v === 'todos' || TIPOS_REL[v])) ui.folha.id = v; break;
       case 'importar': ui.folha = null; render(); return escolherPdf();
       case 'recarregar': return PrestacaoFutebol.recarregar();
       case 'sincronizar': return sincronizar('botao');
@@ -2209,9 +3167,17 @@
       case 'avisos-ok': ui.avisos = null; break;
       case 'fech-aba': ui.fechAba = v; break;
       case 'pago-avulso': ui.folha.campos.pago = v === 'true'; break;
+      case 'avulso-anterior': {
+        // só preenche: descrição, valor e conta de um pagamento da semana passada, em "Fica em aberto"
+        const x = (st.avulsosAnteriores || [])[Number(v)], c = ui.folha && ui.folha.campos; if (!x || !c) break;
+        c.tipo = 'saida'; c.desc = x.descricao; c.valor = num(x.valor); c.pago = false;
+        if (x.conta && st.contas.includes(x.conta)) c.conta = x.conta;
+        break;
+      }
       case 'ok-pagar-avulso': {
         const aid = ui.folha.id;
         if (!resultado(N.pagarAvulso(aid, ui.folha.campos.conta))) return;
+        lembrar(null, 'saida', ui.folha.campos.conta);
         ui.folha = null; render(); await enviarAvulso(aid); break;
       }
       case 'reenviar-avulso': {
@@ -2282,15 +3248,56 @@
       case 'cancelar-pend': {
         const it = acharPend(id, v); if (!it) break;
         if (!window.confirm(`Cancelar o pagamento de ${brl(it.valor)} para ${nomeCob(id)}? Ele sai da fila do Financeiro.`)) return;
-        await comTrava(async () => {
-          const cod = it.codigo || null;
-          if ((await cancelarNoFinanceiro(cod, { gerente: nomeCob(id), valor: it.valor / 100 })) !== 'ok') return;
-          const atual = acharPend(id, it.id, cod);
-          if (atual) resultado(N.removerPendente(id, atual.id), 'Pagamento cancelado.');
-          await gravarJa();
-        });
+        await cancelarPendente(id, it, 'Pagamento cancelado.');
         break;
       }
+      case 'corrigir-pend': {
+        // corrigir = o mesmo "cancelar" e, só se der certo, a folha Pagar com o valor e a conta de antes
+        const it = acharPend(id, v); if (!it) break;
+        if (!window.confirm(`Corrigir o pagamento de ${brl(it.valor)} para ${nomeCob(id)}? Ele é cancelado no Financeiro e a folha abre para você enviar de novo com o valor certo.`)) return;
+        if (!(await cancelarPendente(id, it, 'Pagamento cancelado. Corrija e envie de novo.'))) break;
+        const cobAgora = st.fechada ? null : N.calcular().cobs.find(x => x.id === id);
+        if (!cobAgora) break;
+        // a prestação mudou e agora é o gerente que paga: não abre "Receber" com o valor do pagamento
+        if (recebe(cobAgora)) { toast('Pagamento cancelado. Agora é o gerente que paga: confira a prestação.'); break; }
+        // o pagamento já saiu do Financeiro: fechar a folha sem reenviar pergunta antes ("Descartar?")
+        abrirFolha('baixa', id, { campos: { valor: num(it.valor), conta: st.contas.includes(it.conta) ? it.conta : undefined }, sujo: true });
+        return;
+      }
+      case 'corrigir-avulso': {
+        // pagamento avulso enviado/recusado: cancela o envio (mesmo caminho do "Cancelar o envio") e abre a edição
+        const av = st.avulsos.find(x => mesmo(x.id, id) && x.tipo === 'saida'); if (!av) break;
+        if (av.pago === true || av.aprovadoAguardando) { toast('Esse pagamento já foi aprovado no Financeiro; não dá para corrigir aqui.'); break; }
+        if (!window.confirm(`Corrigir "${av.descricao}" de ${brl(av.valor)}? O envio é cancelado no Financeiro e o pagamento volta para em aberto para você editar.`)) return;
+        let voltou = false;
+        await comTrava(async () => {
+          if ((await cancelarNoFinanceiro(av.codigo, { descricao: av.descricao, valor: av.valor / 100 })) !== 'ok') return;
+          const atual = st.avulsos.find(x => mesmo(x.id, av.id) && x.tipo === 'saida');
+          if (atual) voltou = resultado(N.desfazerPagamentoAvulso(atual.id), 'Voltou para em aberto. Corrija e envie de novo.');
+          await gravarJa();
+        });
+        const atual = voltou && !st.fechada ? st.avulsos.find(x => mesmo(x.id, av.id) && x.tipo === 'saida' && x.pago === false) : null;
+        if (atual) { abrirFolha('editarAvulso', atual.id); return; }
+        break;
+      }
+      case 'ok-editar-avulso': {
+        const c = ui.folha.campos;
+        if (!resultado(N.editarAvulso(ui.folha.id, c.desc, c.valor), 'Pagamento corrigido.')) return;
+        ui.folha = null; render(); await salvarAgora(); break;
+      }
+      case 'corrigir-entrada': {
+        // entrada avulsa: o mesmo "remover" (com estorno no caixa) e, só se der certo, "+ Entrada" já preenchida
+        // (entrada antiga, de antes do caixa automático, não tem "caixa": relançar mandaria ao caixa de novo)
+        const av = st.avulsos.find(x => mesmo(x.id, id) && x.tipo === 'entrada'); if (!av || av.estorno || !av.caixa) break;
+        const antes = { tipo: 'entrada', desc: av.descricao, valor: num(av.valor), conta: st.contas.includes(av.conta) ? av.conta : undefined, data: ehDia(av.data) ? av.data : undefined };
+        if (!window.confirm(`Corrigir a entrada "${av.descricao}" de ${brl(av.valor)}? Ela sai daqui${av.codigo ? ' e do caixa (estorno)' : ''} e a folha "+ Entrada" abre preenchida para você lançar de novo.`)) return;
+        if (av.codigo) avisoEstorno(await desfazerRecebimentoCaixa({ tipo: 'avulso', id: av.id, codigo: av.codigo }), 'Entrada removida. Corrija e toque em "Adicionar".');
+        else { if (!resultado(N.rmAvulso(av.id), 'Entrada removida. Corrija e toque em "Adicionar".')) break; await salvarAgora(); }
+        if (st.avulsos.some(x => mesmo(x.id, av.id)) || st.fechada) break;      // não saiu (estorno falhou): não abre
+        abrirFolha('avulso', null, { visao: 'entrada', campos: antes, sujo: true });   // a entrada já saiu: fechar sem relançar pergunta antes
+        return;
+      }
+      case 'ok-receber-varios': return receberVarios();
       case 'reenviar-pend': {
         const it = acharPend(id, v); if (!it) break;
         await comTrava(async () => {
@@ -2307,7 +3314,15 @@
         break;
       }
       case 'ok-devendo': if (!resultado(N.setDevendoBsx(ui.folha.campos.valor))) return; ui.folha = null; salvar(); break;
-      case 'ok-datas': { const antes = st.semana.ini; if (!resultado(N.trocarSemana(ui.folha.campos.dia))) return; ui.folha = null; if (st.semana.ini !== antes) { audit('fut_semana_datas', { de: antes, para: st.semana.ini }); toast(`Semana: ${N.rotuloSemana()}`); } salvar(); break; }
+      case 'ok-datas': {
+        const antes = st.semana.ini; if (!resultado(N.trocarSemana(ui.folha.campos.dia))) return; ui.folha = null;
+        if (st.semana.ini !== antes) {
+          audit('fut_semana_datas', { de: antes, para: st.semana.ini }); toast(`Semana: ${N.rotuloSemana()}`);
+          // o aviso de PDF repetido / gerado antes do fim da semana passa a valer para as datas novas
+          if (st.pdf && st.pdfMeta) { const c = conferirDoPdf(st.totalBanca, st.pdfMeta); if (c.length) st.pdfMeta.conferir = c; else delete st.pdfMeta.conferir; }
+        }
+        salvar(); break;
+      }
       case 'pdf-baixar': try { const r = pdfRelatorio(id, el.dataset.ftX); baixarBlob(r.blob, r.nome); toast('PDF baixado.'); } catch (err) { toast(err.message || 'Não consegui gerar o PDF.'); } return;
       case 'pdf-compartilhar': {
         let r;
@@ -2322,7 +3337,41 @@
       case 'hist-recarregar': return carregarListaSemanas();
       case 'ignorar-bloco': resultado(N.ignorarBloco(v), `${v} ignorado. Não pergunta de novo.`); break;
       case 'desfazer-ignorar': resultado(N.desfazerIgnorar(v)); break;
-      case 'vincular-bloco': { const gid = (ui.folha && ui.folha.campos['vinc|' + v]) || ''; if (!gid) return toast('Escolha o gerente na lista.'); resultado(N.vincularBloco(v, gid)); break; }
+      case 'vincular-bloco': {
+        const gid = (ui.folha && ui.folha.campos['vinc|' + v]) || ''; if (!gid) return toast('Escolha o gerente na lista.');
+        const r = N.vincularBloco(v, gid); if (r.erro) return toast(r.erro);
+        // juntou ao gerente errado? "desfazer" tira o bloco de novo (volta para Vendedores novos)
+        toastAcao(r.aviso, 'desfazer', () => {
+          if (!podeMexerAgora()) return;
+          if (fichaSuja(gid)) return toast('Salve ou desfaça as alterações do cadastro antes de desfazer.');
+          if (!resultado(N.desvincularBloco(gid, v))) return;
+          refazerFicha(gid); salvar(); render();
+        });
+        break;
+      }
+      case 'tirar-bloco': {
+        const g0 = N.gerente(id); if (!g0) break;
+        if (fichaSuja(id)) return toast('Salve ou desfaça as alterações do cadastro antes de tirar o bloco.');
+        const mv = recebeuOuEnviou(id);
+        if ((mv.rec || mv.env) && !window.confirm(`Tirar o bloco ${v} de ${g0.nome}? ${mv.rec ? 'Ele já tem recebimento lançado nesta semana. ' : ''}${mv.env ? 'A imagem dele já foi enviada e vai ficar como "mudou depois de enviar". ' : ''}O total da prestação muda.`)) return;
+        const r = N.desvincularBloco(id, v); if (r.erro) return toast(r.erro);
+        refazerFicha(id); salvar();
+        const volta = r.desfazer;
+        toastAcao(r.aviso, 'desfazer', () => {
+          if (!podeMexerAgora()) return;
+          if (fichaSuja(id)) return toast('Salve ou desfaça as alterações do cadastro antes de desfazer.');
+          if (!resultado(N.religarBloco(id, volta))) return;
+          refazerFicha(id); salvar(); render();
+        });
+        break;
+      }
+      case 'add-login-pdf': {
+        // o campo já entra sozinho ao sair dele (change); aqui só pega o que ainda estiver digitado
+        const x = C && C.camada.querySelector ? C.camada.querySelector('[data-ft-k="r-lp-novo"]') : null;
+        if (!x || !String(x.value || '').trim()) { if (x && x.focus) x.focus(); return; }
+        if (!addLoginPdfRascunho(x.value)) return;
+        break;
+      }
       case 'ok-inativar': {
         const gid = ui.folha.id, g0 = N.gerente(gid), r = N.inativarGerente(gid);
         if (!resultado(r)) return;
@@ -2339,23 +3388,61 @@
       }
       case 'menu': ui.menu = ui.menu === v ? null : v; break;
       case 'filtro': ui.filtro = v; break;
-      case 'enviar-proxima': { const p = proximaAEnviar(null); if (p) ui.gaveta = { tipo: 'cob', id: p.id }; break; }
-      case 'abrir-cob': ui.gaveta = { tipo: 'cob', id }; ui.spEdit = null; break;
+      case 'enviar-proxima': { const p = proximaAEnviar(null); if (p) { ui.gaveta = { tipo: 'cob', id: p.id }; ui.spEdit = null; ui.ajEdit = null; ui.dvEdit = null; } break; }
+      case 'abrir-cob': ui.gaveta = { tipo: 'cob', id }; ui.spEdit = null; ui.ajEdit = null; ui.dvEdit = null; break;
       case 'fechar-gaveta': if (!fecharGaveta()) return; break;
-      case 'fechar-folha': ui.folha = null; break;
-      case 'nav': { if (!ui.gaveta) break; const lst = listaNav(N.calcular()); const i = lst.findIndex(c => c.id === ui.gaveta.id) + Number(v); ui.gaveta = lst[i] ? { tipo: 'cob', id: lst[i].id } : null; ui.spEdit = null; break; }
+      case 'fechar-folha': if (!fecharFolha()) return; break;
+      // no celular tocar no fundo (para baixar o teclado) não fecha: a folha fecha pelo ✕
+      case 'fundo-folha': if (mobile() || !fecharFolha()) return; break;
+      case 'nav': { if (!ui.gaveta) break; const lst = listaNav(N.calcular()); const i = lst.findIndex(c => c.id === ui.gaveta.id) + Number(v); ui.gaveta = lst[i] ? { tipo: 'cob', id: lst[i].id } : null; ui.spEdit = null; ui.ajEdit = null; ui.dvEdit = null; break; }
       case 'aba': if (ui.gaveta) ui.gaveta.aba = v; break;
       case 'ver-conta': ui.verConta = !ui.verConta; break;
+      case 'ver-logins': ui.verLogins = !ui.verLogins; break;
+      case 'ver-zerados': ui.verZerados = !ui.verZerados; break;
+      case 'ok-corrigir-login': {
+        const F = ui.folha; if (!F || F.tipo !== 'corrigirLogin') return;
+        if (!temCorrPdf()) return toast(MSG_ATUALIZAR);
+        const r = N.corrigirLoginPdf(F.id, F.visao || '', F.campos.prod, F.campos.liq);
+        if (!resultado(r, r && r.igual ? 'Nada mudou.' : r && r.voltou ? 'Voltou ao valor lido do PDF.' : 'Login corrigido. A prestação foi refeita com o valor novo.')) return;
+        if (!r.igual) auditarCorrecaoPdf(r);
+        ui.folha = F.volta || null; break;
+      }
+      case 'voltar-lido': {
+        if (!temCorrPdf()) return toast(MSG_ATUALIZAR);
+        const r = N.voltarLoginLido(id, v || '');
+        if (!resultado(r, 'Voltou ao valor lido do PDF.')) return;
+        if (!r.igual) auditarCorrecaoPdf(r);
+        if (ui.folha && ui.folha.tipo === 'corrigirLogin') ui.folha = ui.folha.volta || null;
+        break;
+      }
+      case 'sinal-liq': {
+        // ± do líquido (o teclado de números do iPhone não tem o "−"): troca o sinal do que está no campo
+        const c = ui.folha && ui.folha.tipo === 'corrigirLogin' ? ui.folha.campos : null; if (!c) break;
+        if (!comSinal(c.liq, false)) return toast('Digite o valor e depois toque em ± para trocar o sinal.');
+        c.liq = comSinal(c.liq, !temMenos(c.liq)); ui.folha.sujo = true;
+        render();
+        const x = C && C.camada.querySelector ? C.camada.querySelector('[data-ft-k="f-liq"]') : null;
+        if (x && document.activeElement === x && x.setSelectionRange) try { const n = String(x.value).length; x.setSelectionRange(n, n); } catch (_) { /* sem cursor */ }
+        return;
+      }
       case 'folha':
+        if (v === 'despesas-planilha' && ui.folha && ui.folha.tipo === 'ajuste' && ui.folha.campos.tipo === 'avulsa' && linhasPreenchidas(ui.folha.campos).length
+          && !window.confirm('Sair deste bloco? As despesas digitadas aqui ainda não foram adicionadas.')) return;
         if (v === 'inativar' && ui.rascunho && JSON.stringify(ui.rascunho.g) !== ui.rascunho.orig) return toast('Salve ou desfaça as alterações do cadastro antes de inativar.');
+        if (v === 'saldoGuardado' && fichaSuja()) return toast('Salve ou desfaça as alterações do cadastro antes de corrigir o saldo.');
+        // ✎ de um login do PDF: na folha do PDF, o ✕ / Salvar voltam para ela
+        if ((v === 'corrigirLogin' && !temCorrPdf()) || (v === 'corrigirValorVale' && !temCorrVale())) return toast(MSG_ATUALIZAR);
+        if (v === 'corrigirLogin') return abrirFolha(v, id, { visao: el.dataset.ftX || '', volta: ui.folha && ui.folha.tipo === 'pdf' ? ui.folha : null });
         return abrirFolha(v, id, el.dataset.ftX ? { visao: el.dataset.ftX } : null);
-      case 'conta': if (ui.folha) ui.folha.campos.conta = v; break;
-      case 'tipo-ajuste': case 'tipo-avulso': ui.folha.campos.tipo = v; if (a === 'tipo-ajuste') delete ui.folha.campos.valor; break;
+      case 'conta': if (ui.folha) { ui.folha.campos.conta = v; ui.folha.campos.contaAuto = false; } break;
+      case 'tipo-ajuste': case 'tipo-avulso': ui.folha.campos.tipo = v; if (a === 'tipo-ajuste') delete ui.folha.campos.valor;
+        if (a === 'tipo-avulso' && ui.folha.campos.contaAuto) delete ui.folha.campos.conta;   // conta de costume do outro tipo
+        break;
       case 'copiar-img-passo': { const sig = assinatura(N.calcular(), id); await copiarImagem(id); ui.etapa[id] = sig; break; }
       case 'img-colada': case 'copiar-msg-avancar': {
         const sig = assinatura(N.calcular(), id);
         if (ui.etapa[id] !== sig) { delete ui.etapa[id]; toast('A prestação mudou depois que a imagem foi copiada. Copie a imagem de novo.'); break; }
-        if (a === 'copiar-msg-avancar') await copiarTexto(N.mensagemWhatsApp());
+        if (a === 'copiar-msg-avancar') await copiarTexto(mensagemPara(v || partesImg(id).id));
         const antes = [st.enviadas[id]];
         delete ui.etapa[id]; st.enviadas[id] = sig; return avancar(ui.gaveta.id, [id], antes);
       }
@@ -2364,19 +3451,35 @@
         const calc = N.calcular(), cob = calc.cobs.find(c => c.id === id); if (!cob) break;
         const chaves = imagensDe(cob).filter(k => destinoImg(cob, k) === v && envioImg(calc, k) !== 'ok');
         const sigs = chaves.map(k => assinatura(calc, k));
-        const arqs = await Promise.all(chaves.map(k => new Promise(res => { const cv = canvasDe(k); if (!cv) return res(null); cv.toBlob(b => res(new window.File([b], nomeArquivo(k), { type: 'image/png' })), 'image/png'); })));
-        const validos = arqs.filter(Boolean);
-        const podeCompartilhar = validos.length && navigator.canShare && navigator.canShare({ files: validos });
-        const plano = async msg => { chaves.forEach(k => baixar(k)); await copiarTexto(N.mensagemWhatsApp()); chaves.forEach((k, i) => { ui.etapa[k] = sigs[i]; }); toast(msg); };
+        const msg = mensagemPara(v);
+        const plano = async aviso => { chaves.forEach(k => baixar(k)); await copiarTexto(msg); chaves.forEach((k, i) => { ui.etapa[k] = sigs[i]; }); toast(aviso); };
+        // PNG já pronto (feito quando a gaveta abriu): o compartilhar abre AINDA no toque, sem esperar nada antes
+        const prontos = chaves.length && chaves.every((k, i) => { const e = pngs.get(k); return !!(e && e.blob && e.sig === sigs[i]); })
+          ? chaves.map(k => arquivoPng(k, pngs.get(k).blob)) : null;
+        let compartilhar = null, copiou = false;
+        if (prontos && navigator.canShare && navigator.canShare({ files: prontos })) {
+          // a mensagem também fica copiada (no iPhone o WhatsApp às vezes fica só com a imagem)
+          try { const w = navigator.clipboard && navigator.clipboard.writeText ? navigator.clipboard.writeText(msg) : null; if (w && w.then) w.then(() => { copiou = true; }, () => {}); } catch (_) { /* sem área de transferência */ }
+          try { compartilhar = navigator.share({ files: prontos, text: msg }); } catch (err) { compartilhar = Promise.reject(err); }
+        }
         try {
-          if (podeCompartilhar) await navigator.share({ files: validos, text: N.mensagemWhatsApp() });
-          else { await plano(`Baixei ${chaves.length > 1 ? 'as imagens' : 'a imagem'} e copiei a mensagem. Depois de mandar no WhatsApp, toque em "Já mandei".`); break; }
+          if (compartilhar) await compartilhar;
+          else {
+            const arqs = await Promise.all(chaves.map(k => new Promise(res => { const cv = canvasDe(k); if (!cv) return res(null); cv.toBlob(b => { zerar(cv); res(new window.File([b], nomeArquivo(k), { type: 'image/png' })); }, 'image/png'); })));
+            const validos = arqs.filter(Boolean);
+            const podeCompartilhar = validos.length && navigator.canShare && navigator.canShare({ files: validos });
+            if (podeCompartilhar) await navigator.share({ files: validos, text: msg });
+            else { await plano(`Baixei ${chaves.length > 1 ? 'as imagens' : 'a imagem'} e copiei a mensagem. Depois de mandar no WhatsApp, toque em "Já mandei".`); break; }
+          }
         } catch (err) {
           if (!err || err.name !== 'AbortError') await plano(`Não deu para abrir o compartilhamento. Baixei ${chaves.length > 1 ? 'as imagens' : 'a imagem'} e copiei a mensagem; depois de mandar, toque em "Já mandei".`);
           break;
         }
         const antes = chaves.map(k => st.enviadas[k]);
-        chaves.forEach((k, i) => { st.enviadas[k] = sigs[i]; delete ui.etapa[k]; }); return avancar(id, chaves, antes);
+        chaves.forEach((k, i) => { st.enviadas[k] = sigs[i]; delete ui.etapa[k]; });
+        avancar(id, chaves, antes);
+        if (copiou) toast('A mensagem também ficou copiada: se ela não for junto, é só colar no WhatsApp.');
+        return;
       }
       case 'ja-mandei': {
         const calc = N.calcular(), cob = calc.cobs.find(c => c.id === id); if (!cob) break;
@@ -2388,7 +3491,31 @@
       }
       case 'sim-enviada': st.enviadas[id] = assinatura(N.calcular(), id); delete ui.etapa[id]; toast('Marcada como enviada.'); break;
       case 'copiar-img': await copiarImagem(id); return;
-      case 'copiar-msg': await copiarTexto(N.mensagemWhatsApp()); return;
+      case 'copiar-msg': await copiarTexto(v ? mensagemPara(v) : N.mensagemWhatsApp()); return;
+      case 'compartilhar-img': {
+        // celular: compartilha só a imagem (não marca como enviada)
+        const e = pngPronto(N.calcular(), id);
+        try {
+          let arq = e ? [arquivoPng(id, e.blob)] : null;
+          if (!arq) { const pr = promessaPng(id); if (!pr) return toast('Imagem não disponível.'); arq = [arquivoPng(id, await pr)]; }
+          if (!(navigator.canShare && navigator.canShare({ files: arq }))) { baixar(id); toast('Este navegador não compartilha imagem; baixei o PNG.'); return; }
+          await navigator.share({ files: arq });
+        } catch (err) { if (!err || err.name !== 'AbortError') { baixar(id); toast('Não deu para compartilhar daqui; baixei o PNG.'); } }
+        return;
+      }
+      case 'lembrar': {
+        // lembrete de cobrança com o que falta AGORA: compartilha no celular (com a imagem da cobrança, se pronta), copia no computador
+        const calc = N.calcular(), cob = calc.cobs.find(c => c.id === id); if (!cob) return;
+        const txt = lembretePara(cob);
+        if (!podeCompartilharImg()) { await copiarTexto(txt, 'Lembrete copiado. Cole no WhatsApp.'); return; }
+        const key = cob.tipo === 'rede' ? cob.id + '|rede' : cob.id + '|gerente', e = pngPronto(calc, key);
+        const arq = e ? [arquivoPng(key, e.blob)] : null;
+        const dados = arq && navigator.canShare && navigator.canShare({ files: arq }) ? { files: arq, text: txt } : { text: txt };
+        let p; try { p = navigator.share(dados); } catch (err) { p = Promise.reject(err); }
+        try { await p; } catch (err) { if (!err || err.name !== 'AbortError') await copiarTexto(txt, 'Não deu para compartilhar daqui; copiei o lembrete. Cole no WhatsApp.'); }
+        return;
+      }
+      case 'desfazer-envio': { const x = ui.enviada; ui.enviada = null; if (x && x.fn) x.fn(); else render(); return; }
       case 'baixar-img': baixar(id); return;
       case 'nao-enviada': delete st.enviadas[id]; delete ui.etapa[id]; break;
       case 'desfazer-toast': { const fn = toastAcao.fn; fecharToast(); if (fn) fn(); return; }
@@ -2409,16 +3536,47 @@
         break;
       }
       case 'rm-campo': resultado(N.zerarCampo(id, v)); break;
-      case 'rm-avulsa': resultado(N.rmDespesaAvulsa(id, Number(v))); break;
+      case 'rm-avulsa': if (resultado(N.rmDespesaAvulsa(id, Number(v)), ui.folha && ui.folha.tipo === 'editarDesp' ? 'Despesa removida.' : null) && ui.folha && ui.folha.tipo === 'editarDesp') ui.folha = null; break;
+      case 'aj-editar': ui.ajEdit = { gid: id, campo: v }; render(); focarCampo('aj-' + v + '-' + id); return;
+      case 'dv-editar': ui.dvEdit = { gid: id, nome: v }; render(); focarCampo('dv-' + id + '-' + v); return;
+      case 'dv-cadastro': resultado(N.voltarDespesaCadastro(id, v), 'Voltou ao valor do cadastro.'); ui.dvEdit = null; break;
+      case 'ok-editar-desp': {
+        const F = ui.folha, c = F.campos;
+        if (!resultado(N.editarDespesaAvulsa(F.id, F.visao, { nome: c.desc, valor: c.valor, abate: c.abate }), 'Despesa corrigida.')) return;
+        ui.folha = null; break;
+      }
       case 'sp-editar': ui.spEdit = id; render(); setTimeout(() => { const x = C && C.camada.querySelector ? C.camada.querySelector(`[data-ft-k="${cssEsc('sp-' + id)}"]`) : null; if (x && x.focus) { x.focus(); if (x.select) x.select(); } }, 0); return;
       case 'sp-auto': resultado(N.voltarAutomatico(id)); ui.spEdit = null; break;
+      case 'sp-sinal': {
+        // ± do ✎ da Semana passada: troca o sinal do que está no campo (ou do valor atual) e grava pelo setCampo de sempre
+        const g = N.gerente(id); if (!g) break;
+        const x = C && C.camada.querySelector ? C.camada.querySelector(`[data-ft-k="${cssEsc('sp-' + id)}"]`) : null;
+        const texto = x && typeof x.value === 'string' ? x.value : num(N.semanaPassadaDe(g));
+        if (!comSinal(texto, false)) return toast('Digite o valor e depois toque em ± para trocar o sinal.');
+        // o campo sai do foco agora: o "change" dele (texto digitado) roda antes, e não depois, quando a gaveta for redesenhada
+        if (x && x.blur && document.activeElement === x) x.blur();
+        if (!resultado(N.setCampo(id, 'semanaPassada', comSinal(texto, !temMenos(texto))))) return;
+        ui.spEdit = id; break;
+      }
+      case 'sinal-ajuste': {
+        const c = ui.folha && ui.folha.campos; if (!c) break;
+        c.valor = comSinal(c.valor, v === '-');
+        render();
+        // o cursor vai para o fim do valor: com o "−" na frente, o próximo dígito cairia antes do último ("-150,050")
+        const x = C && C.camada.querySelector ? C.camada.querySelector('[data-ft-k="f-valor"]') : null;
+        if (x && document.activeElement === x && x.setSelectionRange) try { const n = String(x.value).length; x.setSelectionRange(n, n); } catch (_) { /* sem cursor */ }
+        return;
+      }
       case 'ok-baixa': {
         const F = ui.folha, c = F.campos;
         const cob0 = N.calcular().cobs.find(x => x.id === F.id);
-        if (c.tipo !== 'adiantamento' && cob0 && recebe(cob0) && !temGerador()) return toast(MSG_ATUALIZAR);
-        const r = N.registrarBaixa(F.id, c.valor, c.tipo === 'adiantamento' ? '' : c.conta, c.tipo);
+        if (c.tipo !== 'adiantamento' && cob0 && recebe(cob0) && (!temGerador() || !temDataRec())) return toast(MSG_ATUALIZAR);
+        // data: só vale no recebimento que vai ao caixa (o núcleo confere o limite; vazio = hoje)
+        lerDataFolha(c);
+        const r = N.registrarBaixa(F.id, c.valor, c.tipo === 'adiantamento' ? '' : c.conta, c.tipo, c.data === undefined ? '' : c.data);
         if (!resultado(r)) return;
         ui.ultimaConta[F.id] = c.conta; ui.folha = null;
+        if (c.tipo !== 'adiantamento') lembrar(F.id, r.sentido, c.conta);   // a folha da próxima vez já abre nesta conta
         render();
         if (r.sentido === 'saida' && r.pendente) await enviarPendente(F.id, r.pendente.id);
         else if (r.baixa && r.baixa.tipo === 'pagamento') {
@@ -2429,25 +3587,85 @@
       }
       case 'ok-ajuste': {
         const F = ui.folha, c = F.campos;
-        const r = c.tipo === 'avulsa' ? N.addDespesaAvulsa(F.id, c.nome, c.valor, c.abate)
-          : c.tipo === 'semanaPassada' ? N.setCampo(F.id, 'semanaPassada', c.valor) : N.somarCampo(F.id, c.tipo, c.valor);
+        if (c.tipo === 'avulsa') {
+          const itens = itensDasLinhas(F.id, c);
+          if (!itens.length) return toast('Digite a descrição e o valor da despesa.');
+          const r = N.addDespesasAvulsas(itens);
+          if (!resultado(r, r && r.ok && r.n > 1 ? `${r.n} despesas adicionadas (${brl(r.total)}).` : null)) return;
+          ui.folha = null; break;
+        }
+        const r = c.tipo === 'semanaPassada' ? N.setCampo(F.id, 'semanaPassada', c.valor) : N.somarCampo(F.id, c.tipo, c.valor);
         if (!resultado(r)) return; ui.folha = null; break;
+      }
+      case 'desp-lin-add': { const c = ui.folha && ui.folha.campos; if (!c) break; (c.linhas = c.linhas || []).push(linhaDespVazia()); focarDepois(`[data-ft-k="f-ln${c.linhas.length - 1}"]`); break; }
+      case 'desp-lin-rm': { const c = ui.folha && ui.folha.campos; if (!c || !c.linhas) break; c.linhas.splice(Number(v), 1); if (!c.linhas.length) c.linhas.push(linhaDespVazia()); break; }
+      case 'plan-escolher': return escolherPlanilha();
+      case 'plan-modelo': baixarModeloDespesas(); return;
+      case 'plan-trocar': if (ui.folha) { ui.folha.campos.plan = null; ui.folha.campos.abas = null; } break;
+      case 'plan-ler-colado': {
+        const txt = String((ui.folha && ui.folha.campos.colar) || '').replace(/^\s*\n/, '').trimEnd();
+        if (!txt.trim()) return toast('Cole as linhas copiadas do Excel na caixa.');
+        ui.folha.leitura = (ui.folha.leitura || 0) + 1;          // um arquivo ainda sendo lido não troca estas linhas
+        ui.folha.campos.abas = null;
+        montarPlanoDesp(N.util.linhasDeTexto(txt, { vazias: true }), 'linhas coladas', '', 1); return;
+      }
+      case 'ok-desp-planilha': {
+        const P = ui.folha && ui.folha.campos.plan; if (!P) return;
+        const itens = P.linhas.filter(entraPlan).map(l => ({ gid: gidPlan(l), nome: l.nome, valorCent: l.valorCent, abate: abatePlan(l), linha: l.n }));
+        if (!itens.length) return toast('Nenhuma despesa marcada para adicionar.');
+        const r = N.addDespesasAvulsas(itens);
+        if (!resultado(r, r && r.ok ? `${r.n === 1 ? '1 despesa adicionada' : r.n + ' despesas adicionadas'} · ${brl(r.total)} · ${r.gerentes.length === 1 ? '1 gerente' : r.gerentes.length + ' gerentes'}.` : null)) return;
+        ui.folha = null; break;
       }
       case 'ok-avulso': {
         const c = ui.folha.campos, saida = c.tipo === 'saida';
-        if (!saida && !temGerador()) return toast(MSG_ATUALIZAR);
-        const r = N.addAvulso(c.tipo, c.desc, c.valor, c.conta, saida ? c.pago === true : undefined);
+        if (!saida && (!temGerador() || !temDataRec())) return toast(MSG_ATUALIZAR);
+        // entrada: a data do recebimento (o núcleo confere o limite; vazio = hoje). Pagamento não tem data aqui.
+        if (!saida) lerDataFolha(c);
+        const r = N.addAvulso(c.tipo, c.desc, c.valor, c.conta, saida ? c.pago === true : undefined, saida ? undefined : (c.data === undefined ? '' : c.data));
         if (!resultado(r)) return;
+        if (r.avulso.conta) lembrar(null, saida ? 'saida' : 'entrada', r.avulso.conta);
         ui.folha = null; ui.fechAba = saida ? 'pagamentos' : 'fechamento'; render();
         if (saida && r.avulso.pago === 'pendente') await enviarAvulso(r.avulso.id);
         else if (!saida) avisoRecebimento(await lancarRecebimentoCaixa({ tipo: 'avulso', id: r.avulso.id }), 'Entrada lançada no caixa.', 'Entrada guardada, mas não foi para o caixa. Use "tentar de novo".');
         else { toast('Pagamento em aberto adicionado.'); await salvarAgora(); }
         break;
       }
-      case 'ok-vale': { const c = ui.folha.campos; if (!resultado(N.criarVale(c.ger, c.cod, c.valor, c.obs, c.periodo), 'Vale criado.')) return; ui.folha = null; ui.valeFiltro = 'abertos'; break; }
+      case 'ok-vale': { const c = ui.folha.campos; if (!resultado(N.criarVale(c.ger, c.cod, c.valor, c.obs, c.periodo, c.parcela), 'Vale criado.')) return; ui.folha = null; ui.valeFiltro = 'abertos'; break; }
+      case 'vale-usar': {           // só preenche o campo (não desconta, não grava)
+        const x = N.valesDaSemana(id).find(y => mesmo(y.vale.id, v)), p = x ? Math.min(x.vale.parcela || 0, x.saldoAntes) : 0;
+        if (!ui.gaveta || !(p > 0)) break;
+        ui.gaveta.valePre = Object.assign({}, ui.gaveta.valePre, { [id + '|' + v]: p }); break;
+      }
+      case 'vale-usar-cancelar': if (ui.gaveta && ui.gaveta.valePre) delete ui.gaveta.valePre[id + '|' + v]; break;
+      case 'vale-aplicar': {        // o toque que desconta
+        const pre = ui.gaveta && ui.gaveta.valePre ? ui.gaveta.valePre[id + '|' + v] : undefined;
+        if (pre === undefined) break;            // já entrou pelo campo, ou cancelou
+        if (!resultado(N.aplicarVale(id, v, num(pre)))) return;
+        delete ui.gaveta.valePre[id + '|' + v]; salvar(); break;
+      }
+      case 'ok-editar-vale': {
+        const c = ui.folha.campos, r = N.editarDadosVale(ui.folha.id, { cod: c.cod, obs: c.obs, periodo: c.periodo, parcela: c.parcela });
+        if (!resultado(r, r && r.ok ? (r.mudou ? 'Dados do vale salvos.' : 'Nada mudou.') : null)) return;
+        ui.folha = null; if (r.mudou) salvar(); break;
+      }
       case 'ok-quitar': if (!resultado(N.quitarVale(ui.folha.id), 'Vale quitado.')) return; ui.folha = null; break;
       case 'desfazer-quitacao': resultado(N.desfazerQuitacao(id), 'Quitação desfeita.'); break;
       case 'ok-corrigir-vale': { const c = ui.folha.campos; if (!resultado(N.corrigirVale(ui.folha.id, c.valor, c.obs), 'Vale corrigido.')) return; ui.folha = null; break; }
+      case 'ok-corrigir-valor-vale': {
+        // vale que já teve desconto: o saldo novo = valor novo − o que já foi pago (o núcleo confere tudo)
+        if (!temCorrVale()) return toast(MSG_ATUALIZAR);
+        const F = ui.folha, c = F.campos, pre = N.contaCorrecaoVale(F.id, c.valor);
+        if (!N.travada() && pre.ok && !pre.saldoNovo && pre.valorNovo !== pre.valorAntes && String(c.motivo || '').trim()
+          && !window.confirm(`Com ${brl(pre.valorNovo)} o saldo vai a zero e o vale fica quitado. Confirmar?`)) return;
+        const r = N.corrigirValorVale(F.id, c.valor, c.motivo);
+        if (!resultado(r, r && r.ok ? (!r.mudou ? 'Nada mudou.' : r.quitou ? 'Valor corrigido. O saldo zerou: vale quitado.' : 'Valor do vale corrigido.') : null)) return;
+        if (r.mudou) {
+          const v0 = st.vales.find(x => x.id === F.id) || {};
+          audit('fut_vale_valor_corrigido', { vale: v0.cod, gerente: (N.gerente(v0.gerenteId) || {}).nome || v0.gerenteId, de: r.valorAntes / 100, para: r.valorNovo / 100, saldoDe: r.saldoAntes / 100, saldoPara: r.saldoNovo / 100, motivo: r.motivo, semana: st.semana.ini });
+        }
+        ui.folha = null; break;
+      }
       case 'ok-excluir-vale': if (!resultado(N.excluirVale(ui.folha.id), 'Vale excluído.')) return; ui.folha = null; ui.gaveta = null; break;
       case 'ok-fechar': {
         // antes de fechar, confere o Financeiro: aprovação que chegou entra nesta semana
@@ -2458,7 +3676,8 @@
         if (s && s.mudou) { toast('Chegaram novidades do Financeiro e a prestação mudou. Confira os números e toque em "Confirmar fechamento" de novo.'); render(); return; }
         const r = N.fecharSemana(); if (!resultado(r, 'Semana fechada.')) return;
         audit('fut_semana_fechada', { semana: st.semana.ini, rotulo: N.rotuloSemana(), saldoReal: r.f ? r.f.saldoReal / 100 : null, pendentes: (r.pendentes || []).length });
-        ui.folha = null; break;
+        // fechou: já abre o PDF dos 3 relatórios para mandar aos diretores (compartilhar só com o toque)
+        ui.folha = algumaVisivel() ? { tipo: 'relatorio', id: 'todos', campos: {} } : null; break;
       }
       case 'ok-reabrir': {
         const r = N.reabrirSemana(); if (!resultado(r, 'Semana reaberta.')) return;
@@ -2471,7 +3690,12 @@
       case 'abrir-vale': ui.gaveta = { tipo: 'vale', id }; break;
       case 'cad-aba': ui.cadAba = v; break;
       case 'cad-filtro': ui.cadFiltro = v; break;
-      case 'abrir-ger': abrirCadastroPorCima(id); break;
+      case 'abrir-ger': {
+        // da gaveta da rede (membros): abre a ficha na seção Rede e volta para a rede ao fechar
+        const daRede = ui.gaveta && ui.gaveta.tipo === 'rede' && ui.rascRede;
+        if (daRede && podeEditar() && (JSON.stringify(ui.rascRede.r) !== ui.rascRede.orig || ui.rascRede.dividaMudou)) return toast('Salve a rede (ou feche sem salvar) antes de abrir a ficha do gerente.');
+        abrirCadastroPorCima(id, daRede ? 'rede' : undefined); break;
+      }
       case 'novo-ger': abrirGerente(null); break;
       case 'cadastrar-bloco': abrirCadastroPorCima(null); ui.rascunho.g.blocoPdf = v; ui.rascunho.g.nome = v; break;
       case 'definir-pct': {
@@ -2503,6 +3727,35 @@
       case 'add-faixa': { const f = ui.rascFaixa.t.faixas; f.push({ min: f.length ? f[f.length - 1].min + 100000 : 0, valor: 0 }); break; }
       case 'rm-faixa': ui.rascFaixa.t.faixas.splice(Number(v), 1); break;
       case 'salvar-faixa': if (!resultado(N.salvarTabela(ui.rascFaixa.t), 'Tabela salva.')) return; voltarDaGaveta(); break;
+      case 'nova-tabela': { const t = { id: 'tab-' + (++st.seq), nome: '', faixas: [{ min: 0, valor: 0 }] }; ui.rascFaixa = { t, orig: JSON.stringify(t), novo: true }; ui.gaveta = { tipo: 'faixa', id: t.id }; break; }
+      case 'excluir-tabela': {
+        const t0 = st.tabelas.find(x => x.id === id); if (!t0) break;
+        const uso = id === 'escalonado' ? [] : N.quemUsaTabela(id);
+        if (id !== 'escalonado' && !uso.length && !window.confirm(`Excluir a tabela ${t0.nome}? Nenhum login usa essa tabela.`)) return;
+        if (!resultado(N.excluirTabela(id))) return;      // em uso: diz quem usa
+        voltarDaGaveta(); salvar(); break;
+      }
+      case 'excluir-rede': {
+        const r0 = st.redes.find(x => x.id === id); if (!r0) break;
+        const motivo = N.motivoNaoExcluirRede(id); if (motivo) return toast(motivo);
+        const resp = r0.gerencias.includes(r0.responsavel) ? N.gerente(r0.responsavel) : null;
+        if (!window.confirm(`Excluir a rede ${r0.nome}?${resp ? ` ${resp.nome} volta a ter prestação individual.` : ''}`)) return;
+        if (!resultado(N.excluirRede(id))) return;
+        audit('fut_rede_excluida', { rede: r0.nome, id, semana: st.semana.ini });
+        voltarDaGaveta(); salvar(); break;
+      }
+      case 'ok-socio': {
+        const c = ui.folha.campos, r = N.addSocio(c.nome, c.pct); if (!resultado(r)) return;
+        const soma = st.socios.reduce((t, x) => t + Number(x.pct), 0);
+        toast(Math.abs(soma - 100) < 1e-9 ? 'Sócio incluído.' : `Sócio incluído. Os sócios somam ${soma}%: ajuste para dar 100%.`);
+        ui.folha = null; salvar(); break;
+      }
+      case 'rm-socio': {
+        const i = Number(v), so = st.socios[i]; if (!so) break;
+        if (!window.confirm(`Remover o sócio ${so.nome} (${so.pct}%)? A soma dos sócios precisa voltar a dar 100% para fechar a semana. As semanas já encerradas não mudam.`)) return;
+        if (!resultado(N.removerSocio(i), 'Sócio removido.')) return;
+        salvar(); break;
+      }
       case 'add-conta': {
         const r = raizAtual(), x = r && r.querySelector ? r.querySelector('[data-ft-k="novaConta"]') : null;
         const nome = String((x && x.value) || '').trim();
@@ -2510,7 +3763,33 @@
         if (st.contas.includes(nome)) return toast('Essa conta já existe.');
         st.contas.push(nome); break;
       }
-      case 'rm-conta': st.contas.splice(Number(v), 1); break;
+      case 'rm-conta': {
+        const nome = st.contas[Number(v)]; if (nome === undefined) break;
+        const n = N.usoConta(nome);
+        if (n && !window.confirm(`Remover a conta ${nome}? Ela tem ${n} lançamento(s) nesta semana: continua aparecendo nos saldos do fechamento.`)) return;
+        st.contas.splice(Number(v), 1); break;
+      }
+      case 'saldo-sinal': { const c = ui.folha && ui.folha.campos; if (!c) break; const t = String(c.valor ?? '').trim(); c.valor = /^[-−]/.test(t) ? t.replace(/^[-−]\s*/, '') : '-' + t; break; }
+      case 'saldo-conf': if (ui.folha) ui.folha.campos.conferido = v === 's'; break;
+      case 'ok-saldo-guardado': {
+        const gid = ui.folha.id, g0 = N.gerente(gid), c = ui.folha.campos; if (!g0) break;
+        if (fichaSuja(gid)) return toast('Salve ou desfaça as alterações do cadastro antes de corrigir o saldo.');
+        const r = N.setSaldoGuardado(gid, c.valor, !!c.conferido);
+        if (!resultado(r, r && r.ok ? (r.mudou ? `Saldo guardado de ${g0.nome}: ${brl(r.para)}${r.conferido ? ' (conferido)' : ' (a conferir)'}.` : 'Nada mudou.') : null)) return;
+        if (r.mudou) { audit('fut_saldo_guardado', { gerente: g0.nome, id: gid, de: r.de / 100, para: r.para / 100, conferido: r.conferido, semana: st.semana.ini }); salvar(); }
+        ui.folha = null; refazerFicha(gid); break;
+      }
+      case 'editar-conta': {
+        const n = N.usoConta(v);
+        if (n) return toast(`A conta ${v} tem ${n} lançamento(s) nesta semana: renomeie depois de começar a próxima semana.`);
+        return abrirFolha('conta', v);
+      }
+      case 'ok-conta': {
+        const antigo = ui.folha.id, r = N.renomearConta(antigo, ui.folha.campos.nome);
+        if (!resultado(r, r && r.igual ? 'Nada mudou.' : null)) return;
+        if (!r.igual) { for (const k of Object.keys(ui.ultimaConta)) if (ui.ultimaConta[k] === antigo) ui.ultimaConta[k] = r.nome; salvar(); }
+        ui.folha = null; break;
+      }
       default: return;
     }
     if (GRAVA.has(a)) salvar();
@@ -2521,7 +3800,8 @@
     if (ui.renderDepois) { ui.renderDepois = false; agendar(); }   // conferência chegou enquanto digitava
     const el = e.target;
     if (!el || !el.dataset) return;
-    if (el.hasAttribute && el.hasAttribute('data-ft-arquivo')) { const f = el.files && el.files[0]; if (f) importarArquivo(f, true); return; }
+    if (el.hasAttribute && el.hasAttribute('data-ft-arquivo')) { const f = el.files && el.files[0]; if (f) importarArquivo(f, false); return; }
+    if (el.hasAttribute && el.hasAttribute('data-ft-planilha')) { const f = el.files && el.files[0]; if (f) lerPlanilhaArquivo(f).catch(err => { console.error('[Futebol]', err); toast('Não consegui ler essa planilha.'); }); return; }
     if (!N || app.fase !== 'pronto') return;
     const pode = podeEditar();
     if (el.dataset.ftR !== undefined && ui.rascunho) { if (!pode) return agendar(); return alterarRascunho(el); }
@@ -2536,22 +3816,45 @@
     }
     if (el.dataset.ftFf !== undefined && ui.rascFaixa) {
       if (!pode) return agendar();
+      if (el.dataset.ftFf === 'nome') { ui.rascFaixa.t.nome = el.value; return agendar(); }
       const [i, k] = el.dataset.ftFf.split('.'), val = lerValor(el.value);
       if (Number.isNaN(val) || val < 0) { toast('Valor inválido.'); return agendar(); }
       ui.rascFaixa.t.faixas[Number(i)][k] = val; return agendar();
     }
+    // "Receber vários": a mesma leitura do 'input' (alguns celulares só mandam o 'change')
+    if (ui.folha && ui.folha.tipo === 'receberVarios' && /^rv\./.test(el.dataset.ftF || '')) return aoDigitar(e);
+    // data do recebimento: o campo de data de alguns celulares só manda o 'change'
+    if (ui.folha && el.dataset.ftF === 'data') { marcarFolhaSuja(e); return aoDigitar(e); }   // escolher a data conta como digitar (o voltar / ✕ pergunta antes)
     const c = el.dataset.ftC; if (!c) return;
     if (c === 'valeGer') { ui.valeGer = el.value; return agendar(); }
-    if (['sp', 'vale', 'desp', 'socio', 'msg'].includes(c)) {
+    if (['sp', 'vale', 'desp', 'socio', 'socioNome', 'msg', 'ajcampo', 'despvalor', 'lembrete'].includes(c)) {
       if (!pode) { toast('Você só tem permissão para ver a Prestação Futebol.'); return agendar(); }
       if (app.ocupado) { toast('Aguarde: terminando de lançar no Financeiro…'); return agendar(); }
     }
     let ok = true;
     if (c === 'sp') { ok = resultado(N.setCampo(el.dataset.ftId, 'semanaPassada', el.value)); if (ok) ui.spEdit = null; }
-    else if (c === 'vale') ok = resultado(N.aplicarVale(el.dataset.ftId, el.dataset.ftV, el.value));
+    else if (c === 'ajcampo') {
+      // adiantamento / crédito: o campo tem o TOTAL; 0 ou vazio = remover
+      const gid = el.dataset.ftId, campo = el.dataset.ftV, v = lerValor(el.value);
+      if (!String(el.value || '').trim() || v === 0) {
+        ok = resultado(N.zerarCampo(gid, campo), campo === 'credito' ? 'Crédito removido.' : 'Adiantamento removido.');
+      } else ok = resultado(N.setCampo(gid, campo, el.value));
+      if (ok) ui.ajEdit = null;
+    }
+    else if (c === 'despvalor') {
+      const r = N.setDespesaValor(el.dataset.ftId, el.dataset.ftV, el.value);
+      ok = resultado(r, r && r.voltou ? 'Voltou ao valor do cadastro.' : 'Valor só desta semana. Na semana nova volta ao do cadastro.');
+      if (ok) ui.dvEdit = null;
+    }
+    else if (c === 'vale') {
+      if (ui.gaveta && ui.gaveta.valePre) delete ui.gaveta.valePre[el.dataset.ftId + '|' + el.dataset.ftV];   // digitou: vale o que digitou
+      ok = resultado(N.aplicarVale(el.dataset.ftId, el.dataset.ftV, el.value));
+    }
     else if (c === 'desp') ok = resultado(N.alternarDespesa(el.dataset.ftId, el.dataset.ftV));
     else if (c === 'socio') ok = resultado(N.setSocioPct(Number(el.dataset.ftV), el.value));
+    else if (c === 'socioNome') ok = resultado(N.renomearSocio(Number(el.dataset.ftV), el.value));
     else if (c === 'msg') st.mensagemModelo = el.value;
+    else if (c === 'lembrete') st.lembreteModelo = el.value;
     else return;
     if (ok) salvar();
     agendar();
@@ -2561,18 +3864,77 @@
     if (!el || !el.dataset || !N || app.fase !== 'pronto') return;
     if (el.dataset.ftF !== undefined && ui.folha) {
       const k = el.dataset.ftF;
-      if (k === 'adiant') ui.folha.campos.tipo = el.checked ? 'adiantamento' : 'pagamento';
+      const mR = ui.folha.tipo === 'receberVarios' ? /^rv\.(on|valor|conta)\.(.+)$/.exec(k) : null;
+      if (mR) {                                     // "Receber vários": marcar / valor / conta de uma linha
+        const it = ui.folha.campos.rv && ui.folha.campos.rv[mR[2]]; if (!it) return;
+        if (mR[1] === 'on') { it.on = !!el.checked; return agendar(); }
+        if (mR[1] === 'conta') { it.conta = el.value; return; }
+        it.valor = el.value;
+        const bt = C && C.camada.querySelector ? C.camada.querySelector('[data-ft-k="rv-botao"]') : null;
+        if (bt) bt.textContent = rotuloRv(ui.folha.campos); else agendar();
+        return;
+      }
+      const mL = /^l\.(\d+)\.(nome|valor|abate)$/.exec(k), mP = /^p([gia])\.(\d+)$/.exec(k);
+      if (k === 'paba') {                           // prévia da planilha: outra aba
+        const a = (ui.folha.campos.abas || [])[Number(el.value)], P = ui.folha.campos.plan;
+        if (a && P && a.nome !== P.aba) {
+          const atual = ui.folha.campos.abas.find(x => x.nome === P.aba);
+          if (atual) atual.plan = P;                  // guarda o que foi marcado / escolhido nesta aba
+          if (a.plan) { ui.folha.campos.plan = a.plan; render(); } else montarPlanoDesp(a.linhas, P.origem, a.nome, a.primeira, a.ocultas, a.colunasOcultas);
+        }
+        return;
+      }
+      if (mP) {                                     // prévia da planilha: gerente / incluir / desconta
+        const P = ui.folha.campos.plan, l = P && P.linhas[Number(mP[2])];
+        if (!l) return;
+        if (mP[1] === 'g') { l.gidEscolhido = el.value || null; if (l.incluir !== true || dupPlan(l)) delete l.incluir; }
+        else if (mP[1] === 'i') l.incluir = !!el.checked;
+        else l.abate = !!el.checked;
+        return agendar();
+      }
+      if (mL) {
+        const l = (ui.folha.campos.linhas || [])[Number(mL[1])];
+        if (l) {
+          if (mL[2] === 'valor' && String(l.valor ?? '') !== el.value) delete l.confira;   // mudou o valor: conferido
+          l[mL[2]] = mL[2] === 'abate' ? !!el.checked : el.value;
+          if (!linhaDespPreenchida(l)) { delete l.confira; delete l.fora; }                  // linha apagada: os avisos da colagem não valem mais
+        }
+      } else if (k === 'adiant') ui.folha.campos.tipo = el.checked ? 'adiantamento' : 'pagamento';
       else if (k === 'abate') ui.folha.campos.abate = el.checked;
+      else if (k === 'data') ui.folha.campos.data = valorData(el);
       else ui.folha.campos[k] = el.value;
       if (k === 'adiant') return agendar();
       const fr = C && C.camada.querySelector ? C.camada.querySelector('[data-ft-frase]') : null;
-      if (fr) fr.innerHTML = ui.folha.tipo === 'baixa' ? fraseBaixa(N.calcular().cobs.find(x => x.id === ui.folha.id), ui.folha.campos.valor) : ui.folha.tipo === 'ajuste' ? fraseAjuste(ui.folha.id, ui.folha.campos) : '';
+      if (fr) fr.innerHTML = fraseDaFolha();
+      const sn = k === 'valor' && C && C.camada.querySelector ? C.camada.querySelector('[data-ft-sinal]') : null;
+      if (sn) sn.innerHTML = chipsSinal(ui.folha.campos.valor);      // "Gerente deve" / "A favor do gerente" seguem o texto
       return;
     }
     const c = el.dataset.ftC;
-    if (c === 'busca') { ui.busca = el.value; agendar(); }
-    else if (c === 'cadBusca') { ui.cadBusca = el.value; agendar(); }
-    else if (c === 'valeBusca') { ui.valeBusca = el.value; agendar(); }
+    if (c === 'busca') { ui.busca = el.value; atualizarLista('semana', listaSemana); }
+    else if (c === 'cadBusca') { ui.cadBusca = el.value; atualizarLista('cadastro', listaCadastro); }
+    else if (c === 'valeBusca') { ui.valeBusca = el.value; atualizarLista('vales', listaVales); }
+  }
+  // Busca: troca só a lista ([data-ft-lista]); o campo que está com o foco (e o teclado do celular) fica como está.
+  // Sem a lista na tela (outra tela, outra aba do cadastro), redesenha tudo como antes.
+  function atualizarLista(tela, fn) {
+    const r = ui.tela === tela ? raizAtual() : null;
+    const el = r && r.querySelector ? r.querySelector('[data-ft-lista]') : null;
+    if (!el || !N) return agendar();
+    el.innerHTML = fn(N.calcular());
+  }
+  // Colar do Excel (várias linhas / colunas) numa caixa de despesa do "+ Ajuste": vira várias despesas
+  function aoColar(e) {
+    const el = e.target;
+    if (!el || !el.dataset || !N || app.fase !== 'pronto' || !ui.folha || ui.folha.tipo !== 'ajuste' || ui.folha.campos.tipo !== 'avulsa') return;
+    const m = /^l\.(\d+)\.(nome|valor)$/.exec(el.dataset.ftF || '');
+    if (!m) return;
+    let txt = '';
+    try { txt = (e.clipboardData && e.clipboardData.getData('text/plain')) || ''; } catch (_) { txt = ''; }
+    if (!/[\t\n]/.test(txt.trimEnd())) return;     // um texto só: cola normal
+    e.preventDefault();
+    if (!podeEditar()) return toast('Você só tem permissão para ver a Prestação Futebol.');
+    colarLinhasDesp(Number(m[1]), txt);
   }
   function aoTeclar(e) {
     if (e.key !== 'Enter' || !e.target || !e.target.matches || !e.target.matches('input.ft-in')) return;
@@ -2581,6 +3943,11 @@
     else if (ui.folha && t.closest && t.closest('.ft-folha')) {
       e.preventDefault();
       if (t.dataset.ftF !== undefined) aoDigitar({ target: t });
+      // "Receber vários" lança dinheiro de vários gerentes: o Enter só termina o campo, nunca lança
+      if (ui.folha.tipo === 'receberVarios') { if (t.blur) t.blur(); return; }
+      const mL = /^l\.(\d+)\.(nome|valor)$/.exec(t.dataset.ftF || '');
+      const prox = mL && C.camada.querySelector ? C.camada.querySelector(mL[2] === 'nome' ? `[data-ft-k="f-lv${mL[1]}"]` : `[data-ft-k="f-ln${Number(mL[1]) + 1}"]`) : null;
+      if (prox && prox.focus) { prox.focus(); return; }
       const b = C && C.camada.querySelector ? C.camada.querySelector('.ft-folha-rod .primary') : null;
       if (b && b.click) b.click();
     } else if (t.dataset.ftC || t.dataset.ftR !== undefined || t.dataset.ftRr !== undefined || t.dataset.ftFf !== undefined) t.blur();
@@ -2598,20 +3965,78 @@
     const f = e.dataTransfer.files && e.dataTransfer.files[0];
     if (f) importarArquivo(f, false);
   }
+  // Teclado do celular: com um campo da folha / gaveta em foco, a folha / gaveta sobe acima do teclado
+  // (window.visualViewport), para o botão de confirmar não ficar escondido. Só no celular; ao sair do campo volta ao normal.
+  const teclado = { caixa: null, ouvindo: false, baixo: 0 };
+  function limparTeclado(cx) { if (cx && cx.style) { cx.style.bottom = ''; cx.style.top = ''; cx.style.maxHeight = ''; } }
+  function soltarTeclado() {
+    const vv = window.visualViewport;
+    limparTeclado(teclado.caixa);
+    teclado.caixa = null; teclado.baixo = 0;
+    if (teclado.ouvindo && vv && vv.removeEventListener) { vv.removeEventListener('resize', ajustarTeclado); vv.removeEventListener('scroll', ajustarTeclado); }
+    teclado.ouvindo = false;
+  }
+  // o campo com o foco continua visível dentro da área que rola (sem rolar a página)
+  function mostrarCampo(el) {
+    try {
+      const box = el.closest('.ft-folha-corpo, .ft-gaveta-corpo');
+      if (!box || !el.getBoundingClientRect) return;
+      const r = el.getBoundingClientRect(), b = box.getBoundingClientRect();
+      if (r.bottom > b.bottom) box.scrollTop += r.bottom - b.bottom + 8;
+      else if (r.top < b.top) box.scrollTop -= b.top - r.top + 8;
+    } catch (_) { /* sem medida */ }
+  }
+  // altura do que não rola na gaveta (cabeçalho, topo, rodapé)
+  function parteParada(cx) {
+    let h = 0;
+    for (const f of Array.from(cx.children || [])) if (!(f.classList && f.classList.contains('ft-gaveta-corpo'))) h += Number(f.offsetHeight) || 0;
+    return h;
+  }
+  function ajustarTeclado() {
+    const vv = window.visualViewport, ativo = document.activeElement;
+    let caixa = null;
+    const campo = !!ativo && /^(INPUT|TEXTAREA|SELECT)$/.test(String(ativo.tagName || '').toUpperCase());
+    try { caixa = vv && campo && mobile() && ativo.closest ? ativo.closest('.ft-folha, .ft-gaveta') : null; } catch (_) { caixa = null; }
+    if (!caixa) { soltarTeclado(); return; }
+    if (teclado.caixa !== caixa) { limparTeclado(teclado.caixa); teclado.caixa = caixa; teclado.baixo = 0; }
+    if (!teclado.ouvindo && vv.addEventListener) { vv.addEventListener('resize', ajustarTeclado); vv.addEventListener('scroll', ajustarTeclado); teclado.ouvindo = true; }
+    const alto = Number(window.innerHeight) || 0, vh = Number(vv.height) || alto, topo = Math.max(0, Number(vv.offsetTop) || 0);
+    const folha = !!(caixa.classList && caixa.classList.contains('ft-folha'));
+    // com a tela ampliada (pinça) a diferença não é o teclado: não mexe.
+    // Gaveta com a parte que não rola alta demais (ficha do gerente: o topo fica parado): encolhida, o campo
+    // ficaria atrás do teclado; fica como antes (o próprio celular rola a tela até o campo).
+    const baixo = Number(vv.scale) > 1.05 || (!folha && parteParada(caixa) + 60 > vh) ? 0 : Math.max(0, Math.round(alto - vh - topo));
+    caixa.style.bottom = baixo ? baixo + 'px' : '';
+    if (folha) caixa.style.maxHeight = baixo ? Math.max(160, Math.round(vh - 8)) + 'px' : '';
+    else caixa.style.top = baixo && topo ? Math.round(topo) + 'px' : '';
+    if (baixo && baixo !== teclado.baixo) mostrarCampo(ativo);
+    teclado.baixo = baixo;
+  }
   function ligarEventos(el, ehCamada) {
     el.addEventListener('click', e => { aoClicar(e).catch(err => { console.error('[Futebol]', err); toast('Algo deu errado: ' + ((err && err.message) || err)); }); });
     el.addEventListener('change', aoMudar);
     el.addEventListener('input', aoDigitar);
     el.addEventListener('keydown', aoTeclar);
+    el.addEventListener('paste', aoColar);
+    el.addEventListener('input', marcarFolhaSuja);
+    el.addEventListener('paste', marcarFolhaSuja);
     // a conferência do Financeiro não redesenha enquanto alguém digita: redesenha quando sai do campo
     el.addEventListener('focusout', () => { if (ui.renderDepois) setTimeout(() => { if (ui.renderDepois && !campoEmEdicao()) render(); }, 0); });
     if (!ehCamada) { el.addEventListener('dragover', aoArrastar); el.addEventListener('drop', aoSoltar); }
+    else {
+      // folhas e gavetas: teclado do celular
+      el.addEventListener('focusin', ajustarTeclado);
+      el.addEventListener('focusout', () => { if (teclado.caixa) setTimeout(ajustarTeclado, 0); });
+      // ± e "Gerente deve / A favor do gerente": o campo do valor não perde o foco no toque (o "change" do campo
+      // fecharia o ✎ e redesenharia a gaveta antes do toque chegar no botão)
+      el.addEventListener('mousedown', e => { if (e.target && e.target.closest && e.target.closest('[data-ft-a="sp-sinal"], [data-ft-a="sinal-ajuste"], [data-ft-a="sinal-liq"]')) e.preventDefault(); });
+    }
   }
   // Esc fecha menu / folha / gaveta — só quando uma delas está aberta
   document.addEventListener('keydown', e => {
     if (e.key !== 'Escape' || !(ui.menu || ui.folha || ui.gaveta) || !N) return;
     if (ui.menu) { ui.menu = null; render(); }
-    else if (ui.folha) { ui.folha = null; render(); }
+    else if (ui.folha) { if (fecharFolha()) render(); }
     else if (ui.gaveta) { if (fecharGaveta()) render(); }
   });
 
@@ -2688,6 +4113,7 @@
     try { trocarEstado(r.estado, r.versao); }
     catch (e) { app.fase = 'erro'; app.erroCarga = 'Os dados salvos da prestação estão com problema: ' + ((e && e.message) || e); render(); return; }
     app.fase = 'pronto';
+    aplicarIntencao();
     render();
     await sincronizar(false);
   }
@@ -2698,6 +4124,7 @@
     garantirCamadas();
     prepararRaiz(t);
     if (app.fase === 'pronto' && N) {
+      aplicarIntencao();
       render();
       await recarregarSeMudou(false);
       await sincronizar(false);
@@ -2738,8 +4165,13 @@
 
   // ================================================================ API + ganchos
   const PrestacaoFutebol = {
-    abrir,
+    // abrir(tela): gancho do roteador · abrir(tela, intencao): vai para a tela (roteador) e aplica a intenção
+    abrir: (tela, it) => (it && typeof it === 'object' ? irCom(tela, it) : abrir(tela)),
     recarregar,
+    // Resumo do Início (js/futebol/fut-inicio.js), só leitura: cópia do estado da tela enquanto
+    // há algo ainda não gravado no banco (ou uma operação de dinheiro em andamento); senão null.
+    estadoNaoGravado: () => ((N && app.fase === 'pronto' && !app.empresaMudou && (app.sujo || app.timer || app.salvando || app.ocupado > 0))
+      ? { estado: N.exportar(), empresaId: app.empresaId || null, ocupado: app.ocupado > 0 || app.salvando } : null),
     // só para diagnóstico e testes (não muda nada)
     _interno: () => ({ N, st, ui, app, render, salvarAgora, sincronizar }),
   };
@@ -2752,6 +4184,7 @@
       const obs = new window.MutationObserver(() => {
         if (algumaVisivel()) return;
         if (ui.gaveta || ui.folha || ui.menu) { limparUi(); if (C) C.camada.innerHTML = ''; }
+        if (volta.noTopo) agendarVoltar();       // o roteador já trocou a entrada da sentinela: só esquece
       });
       for (const t of NOMES_TELA) { const el = document.getElementById(TELAS[t].secao); if (el) obs.observe(el, { attributes: true, attributeFilter: ['class', 'style'] }); }
     }
@@ -2762,10 +4195,17 @@
   setInterval(() => {
     if (app.fase === 'pronto' && algumaVisivel() && naTela()) sincronizarQuieto();
   }, SINCRONIZAR_MS);
-  // Voltou para esta aba: confere o Financeiro na hora
+  // Foi para o fundo (WhatsApp, outra aba) ou a página vai sair: grava já o que falta, sem conferir o Financeiro.
+  // O celular pode descarregar a aba enquanto está no WhatsApp; os 400 ms do salvar() seriam tarde.
+  function gravarAoSair() {
+    if (app.fase === 'pronto' && N && (app.timer || app.sujo)) salvarAgora(app.motivo || 'usuario');
+  }
+  // Voltou para esta aba: confere o Financeiro na hora. Foi para o fundo: grava já.
   document.addEventListener('visibilitychange', () => {
-    if (naTela() && app.fase === 'pronto' && N && algumaVisivel()) sincronizarQuieto();
+    if (!naTela()) { gravarAoSair(); return; }
+    if (app.fase === 'pronto' && N && algumaVisivel()) sincronizarQuieto();
   });
+  window.addEventListener('pagehide', gravarAoSair);
   // Troca de empresa sem recarregar a página: nunca misturar prestações de empresas diferentes.
   // Com algo ainda por gravar a tela fica só para consulta (e o recarregamento da página pergunta antes).
   // A empresa fixada NÃO é solta aqui (como na troca em outra aba): o resto de uma operação de dinheiro

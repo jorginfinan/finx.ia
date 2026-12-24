@@ -135,6 +135,7 @@
     };
     const medida = document.createElement('canvas'); medida.width = W; medida.height = 10;
     const altura = Math.ceil(pintar(medida.getContext('2d')));
+    medida.width = 0; medida.height = 0;   // solta a memória do canvas de medir (iPhone tem limite de canvas)
     const canvas = document.createElement('canvas'); canvas.width = W; canvas.height = altura;
     pintar(canvas.getContext('2d'));
     return canvas;

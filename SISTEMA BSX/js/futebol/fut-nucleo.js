@@ -51,6 +51,114 @@
     return v >= 0 && v <= 100 ? v : NaN;
   }
 
+  // ---------- planilha de despesas (Excel / CSV / linhas coladas) ----------
+  // Nome para comparar: sem acento, maiúsculo, só letras e números ("Júnior GE-Bets" → "JUNIORGEBETS")
+  const chaveNome = s => String(s ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '').toUpperCase().replace(/[^A-Z0-9]+/g, '');
+  // Texto colado do Excel (colunas com TAB) ou CSV (; , ou TAB, com aspas) → [[células]] sem linhas vazias.
+  // op.vazias: mantém as linhas vazias como [] (o índice continua sendo o número da linha do arquivo).
+  // Separador: TAB (o Excel sempre cola com TAB) > ";" (CSV do Excel em português) > "," — a vírgula só
+  // separa quando não é a dos centavos ("535,00") e aparece igual em todas as linhas.
+  function linhasDeTexto(texto, op = {}) {
+    const t = String(texto ?? '').replace(/^﻿/, '').replace(/\r\n?/g, '\n');
+    // amostra: as 5 primeiras linhas do arquivo, sem o que está entre aspas (a célula com quebra de linha fica numa linha só)
+    const amostra = [];
+    { let o = '', q = false, ini = true;
+      for (const c of t) {
+        if (q) { if (c === '"') q = false; continue; }
+        if (c === '"' && ini) { q = true; continue; }
+        if (c === '\n') { if (o.trim()) amostra.push(o); o = ''; ini = true; if (amostra.length >= 5) break; continue; }
+        o += c; ini = /[\t;,]/.test(c) || (ini && c === ' ');
+      }
+      if (o.trim() && amostra.length < 5) amostra.push(o); }
+    const conta = (l, ch) => l.split(ch).length - 1;
+    const em = ch => amostra.filter(l => conta(l, ch)).length;
+    const emVirgula = amostra.filter(l => /,/.test(l.replace(/\d,\d{1,2}(?!\d)/g, ''))).length;
+    let sep = null;
+    if (em('\t')) sep = '\t';
+    else if (em(';') && em(';') >= emVirgula) sep = ';';
+    else if (emVirgula && new Set(amostra.map(l => conta(l, ','))).size === 1) sep = ',';
+    // [F13] CSV com vírgula em que uma linha omitiu as vírgulas finais (célula vazia no fim): o título manda
+    // (com centavos sem aspas, "80,50", a vírgula é ambígua: não aceita)
+    else if (emVirgula === amostra.length && amostra.length > 1 && amostra.every(l => conta(l, ',') <= conta(amostra[0], ','))
+      && !amostra.some(l => /\d,(\d{2}|[2-9])(?=\s*(,|$))/.test(l))
+      && amostra[0].split(',').map(tipoCabecalho).filter(Boolean).length >= 2) sep = ',';
+    const linhas = [];
+    let lin = [], cel = '', aspas = false, quebras = 0;
+    const fimCel = () => { lin.push(cel.trim()); cel = ''; };
+    const fimLin = () => {
+      fimCel();
+      if (lin.some(c => c !== '')) linhas.push(lin); else if (op.vazias) linhas.push([]);
+      if (op.vazias) for (; quebras > 0; quebras--) { const v = []; v.quebra = true; linhas.push(v); }     // célula com quebra de linha: ocupa mais linhas no arquivo
+      lin = []; quebras = 0;
+    };
+    for (let i = 0; i < t.length; i++) {
+      const c = t[i];
+      if (aspas) {
+        if (c === '"' && t[i + 1] === '"') { cel += '"'; i++; }
+        else if (c === '"') aspas = false;
+        else { if (c === '\n') quebras++; cel += c; }
+      } else if (c === '"' && cel.trim() === '') { aspas = true; cel = ''; }
+      else if (sep && c === sep) fimCel();
+      else if (c === '\n') fimLin();
+      else cel += c;
+    }
+    fimLin();
+    return linhas;
+  }
+  const MAX_LINHAS_PLANILHA = 500;
+  // Valor de uma célula: número do Excel (reais) ou texto "R$ 1.234,56" → centavos; vazio → null; inválido → NaN
+  function valorCelula(c) {
+    if (c === null || c === undefined || c instanceof Date) return null;
+    if (typeof c === 'number') return Number.isFinite(c) ? Math.round(Number((c * 100).toPrecision(15))) : NaN;
+    const t = String(c).trim();
+    if (!t) return null;
+    return lerValor(t);
+  }
+  // SIM/NÃO escrito (coluna "desconta da base" sem cabeçalho): número não conta
+  const ehSimNaoTexto = c => typeof c === 'string' && /^(SIM|NAO|S|N|X|VERDADEIRO|FALSO)$/.test(chaveNome(c));
+  const semAcento = s => String(s ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '').toUpperCase().trim();
+  // linha de total da planilha: "TOTAL", "Total de despesas", "Total R$", "Subtotal Ronaldo", "Soma", "Valor total"
+  const ehTotal = s => /^(SUB\s*-?\s*)?TOTA(L|IS)\b|^SOMA\b|^VALOR\s+TOTAL\b|^(SUB)?TOTALGERAL$/.test(semAcento(s));
+  // [F11] só a palavra de total (como na 1ª versão): vale mesmo com o nome do gerente na linha
+  const ehTotalExato = s => /^(TOTAL|TOTAIS|SUBTOTAL|SOMA|TOTALGERAL|VALORTOTAL)$/.test(chaveNome(s));
+  // [F9] ✓ / ✔ / OK também são SIM
+  const ehSim = c => { if (/^[✓✔☑]$/.test(String(c ?? '').trim())) return true; const k = chaveNome(c); return /^(SIM|S|X|VERDADEIRO|TRUE|1|OK)$/.test(k) || (/^(SIM|DESCONTA|ABATE)/.test(k) && !/\bN(AO)?\b/.test(semAcento(c))); };
+  const textoCelula = c => (c === null || c === undefined || c instanceof Date ? '' : String(c).replace(/\s+/g, ' ').trim());
+  const NAO_VALOR = /^(DATA|DIA\b|QTD|QTDE|QUANT(?!IA)|N[º°O.]?\s*(DO|DA|DE)?\s*(RECIBO|NOTA|DOC)|NUMERO|SEMANA)/;
+  // Título de coluna → tipo. "Data da despesa", "Qtd" e "Dia" não são colunas de despesa.
+  function tipoCabecalho(c) {
+    const k = typeof c === 'string' ? semAcento(c) : '';
+    if (!k || NAO_VALOR.test(k)) return null;
+    // [F12] "Tipo (entrada/saída)", "D/C (débito/crédito)": é o tipo do lançamento, não o valor
+    if (/^TIPO\b/.test(k)) return 'desc';
+    if (/^(D\s*\/\s*C|C\s*\/\s*D|E\s*\/\s*S)\b|ENTRADA\s*\/\s*SAIDA|SAIDA\s*\/\s*ENTRADA|DEBITO\s*\/\s*CREDITO|CREDITO\s*\/\s*DEBITO/.test(k) && !/VALOR|\bVLR\b|R\$/.test(k)) return null;
+    if (/DESCONTA|ABATE|\bBASE\b/.test(k)) return 'abate';
+    if (/VALOR|QUANTIA|R\$|^TOTAL$|PRECO|\bVLR\b|^VL\b|DEBITO|SAIDA|MONTANTE/.test(k)) return 'valor';
+    if (/GERENTE|SUPERVISOR|CAMBISTA|VENDEDOR|^NOME$|RESPONSAVEL/.test(k)) return 'gerente';
+    if (/DESCR|DESPESA|HISTORICO|INFORMA|^OBS|MOTIVO|REFERENTE|^ITEM|DETALHE|^TIPO\b|CATEGORIA/.test(k)) return 'desc';
+    return null;
+  }
+  // Duas colunas do mesmo tipo: fica a mais clara ("Descrição" ganha de "Tipo de despesa"; "Valor total" de "Valor unitário")
+  // [F1] preço de uma unidade (litro, diária, hora, km, pessoa): perde do TOTAL
+  const POR_UNIDADE = /UNIT|PRECO|\bP\s*\/|\bPOR\b|DIARIA|\bHORA\b|\bKM\b|LITRO|PESSOA/;
+  // [F1] coluna de quantidade além de QTD: LITROS, DIÁRIAS, HORAS, KM, PESSOAS, Nº DE DIAS
+  const QTD_TITULO = /^(QTD|QTDE|QUANT(?!IA))|UNIT|^N[º°O.]?\s*(DE\s+)?(DIAS|DIARIAS|HORAS|PESSOAS|LITROS)\b|^(LITROS?|DIAS|DIARIAS|HORAS|PESSOAS|KM)\b/;
+  // [F2] o valor final (pago, líquido, aprovado) ganha do previsto / bruto / orçado / solicitado
+  const VALOR_FINAL = /PAGO|LIQUIDO|APROVADO|FINAL|EFETIVO/;
+  const NAO_FINAL = /\b(A\s+SER|JA|NAO)\s+PAGO/;      // "valor a ser pago", "já pago", "não pago": não é o valor da despesa
+  const VALOR_DESPESA = /^(R\$\s*)?((VALOR|VLR|VL)\.?\s+((DAS?|DOS?|DE)\s+)?)?(DESPESAS?|GASTOS?)(\s*[-–:]?\s*\(?\s*(EM\s+)?(R\$|REAIS)\s*\)?)?$/;
+  function pesoCabecalho(tipo, c, temQtd) {
+    const k = semAcento(c);
+    if (tipo === 'desc') return /DESCR|HISTORICO/.test(k) ? 2 : /^TIPO\b|CATEGORIA/.test(k) ? 0 : 1;
+    if (tipo === 'valor') return /TOTAL/.test(k) ? (temQtd ? 3 : 1) : POR_UNIDADE.test(k) ? 0 : (VALOR_FINAL.test(k) && !NAO_FINAL.test(k)) || VALOR_DESPESA.test(k) ? 2 : 1;
+    if (tipo === 'gerente') return /^((NOME|RESP|RESPONSAVEL|SUP|GER)(?![A-Z0-9])([\s.\-–:\/()_]|\b(DOS?|DAS?|DE|A|O)\b)*)?(GERENTE|SUPERVISOR)/.test(k) ? 2 : /^((NOME|RESP|RESPONSAVEL|SUP|GER|LOGIN|USUARIO)(?![A-Z0-9])([\s.\-–:\/()_]|\b(DOS?|DAS?|DE|COMPLETO|A|O)\b)*|SUB\s*-?\s*)?(GERENTE|SUPERVISOR)/.test(k) ? 1.5 : 1;      // [F10] GERENTE ganha de CAMBISTA (não "VISTO GERENTE")
+    return 1;
+  }
+  const ehDinheiro = c => { const v = valorCelula(c); return v !== null && !Number.isNaN(v); };
+  // parece dinheiro: "535,00", "R$ 80", 45,9 (número com centavos)
+  const pareceDinheiro = c => (typeof c === 'number' ? !Number.isInteger(c) : /R\$|\d,\d{1,2}\s*$/.test(textoCelula(c)));
+  const ehZeroUm = c => c === 0 || c === 1 || /^[01]$/.test(textoCelula(c));
+
   const PLANOS = {
     opcao1: { nome: 'Opção 1 — 15% + corretor 10%', pctCorretor: 10, aplica: g => { g.supervisor = { pct: 15, base: 'liquido_menos_despesas' }; delete g.sociedade; } },
     opcao2: { nome: 'Opção 2 — 25% direto no líquido', pctCorretor: 0, aplica: g => { g.supervisor = { pct: 25, base: 'liquido' }; delete g.sociedade; } },
@@ -64,6 +172,8 @@
   // ---------- semana (segunda a domingo) e estado inicial ----------
   const FORMATO = 1;
   const MENSAGEM_PADRAO = 'Bom dia @, tudo bem?\nSegue sua prestação de contas.\nPor gentileza, verifique se está tudo certo.';
+  // Lembrete de cobrança ("Lembrar no WhatsApp" na gaveta): {falta} e {semana} são trocados na hora
+  const LEMBRETE_PADRAO = 'Bom dia @, tudo bem?\nAinda falta {falta} da prestação {semana}.\nQuando puder, me avise.';
   const pad2 = n => String(n).padStart(2, '0');
   function somarDias(iso, d) { const x = new Date(iso + 'T12:00:00Z'); x.setUTCDate(x.getUTCDate() + d); return x.toISOString().slice(0, 10); }
   function hojeLocal() { const d = new Date(); return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`; }
@@ -83,6 +193,7 @@
       semana: semanaDe(hoje),
       gerentes: [], redes: [], tabelas: [tabelaEscalonado(M)], socios: [], contas: [],
       pdf: null, totalBanca: null, pdfInfo: null, pdfMeta: null,
+      pdfCorrecoes: {},  // login do PDF corrigido à mão: "BLOCO|LOGIN" → { producao, liquido, lido:{producao, liquido}, pdf (de qual PDF), em }
       lanc: {},          // por gerente: adiantamento, semanaPassada, credito, valesAplicados{}, despesasOff{}, avulsas[]
       dividas: {},       // dívida guardada por cobrança (sociedades)
       baixas: {},        // por cobrança: o que já valeu [{id, valor, conta, tipo:'pagamento'|'adiantamento', sentido, codigo?, caixa?, aprovadoEm?}]
@@ -98,6 +209,9 @@
       spAuto: {},        // semana passada automática (veio do fechamento anterior)
       historico: [],     // semanas encerradas (resumo): [{uid, ini, fim, rotulo, saldoReal}] (no máximo 60)
       mensagemModelo: MENSAGEM_PADRAO,
+      contaDe: {},       // última conta usada com cada cobrança: { cobId: { entrada, saida } } (só sugestão; passa de semana)
+      contaAvulso: {},   // última conta usada nos avulsos: { entrada, saida }
+      lembreteModelo: LEMBRETE_PADRAO,
     };
   }
 
@@ -130,6 +244,7 @@
     if (!st.semana.fim) st.semana.fim = somarDias(st.semana.ini, 6);
     st.semana.uid = 'futsem-' + st.semana.ini;
     if (!st.tabelas.some(t => t.id === 'escalonado')) st.tabelas.unshift(tabelaEscalonado(M));
+    if (!st.pdfCorrecoes || typeof st.pdfCorrecoes !== 'object' || Array.isArray(st.pdfCorrecoes)) st.pdfCorrecoes = {};
     // seq nunca volta para trás (ids continuam únicos mesmo se o seq salvo estiver menor)
     let maior = Number(st.seq) || 100;
     const ver = id => { const n = typeof id === 'number' ? id : Number(String(id || '').replace(/^v/, '')); if (Number.isFinite(n) && n > maior) maior = n; };
@@ -162,6 +277,9 @@
     const op = opcoes || {};
     const ARR = { arredondamento: 'planilha' };
     let st;
+    // correções do PDF gravadas (não vazias ou estragadas): a conferência é refeita no fim (ver exportar)
+    const corGravadas = estado && typeof estado === 'object' && estado.pdfCorrecoes !== undefined
+      && !(estado.pdfCorrecoes && typeof estado.pdfCorrecoes === 'object' && !Array.isArray(estado.pdfCorrecoes) && !Object.keys(estado.pdfCorrecoes).length);
     if (estado && typeof estado === 'object') { st = clone(estado); completar(st, M); }
     else { st = estadoVazio(M, op.hoje); if (op.semente) aplicarSemente(st, op.semente, M); }
     // tabela de ajuda escrita dentro do login → liga à tabela do cadastro (editar a tabela muda o cálculo)
@@ -186,10 +304,136 @@
       for (const x of (g.extrasPdf || [])) f.push({ bloco: x.bloco, logins: x.logins || null });
       return f;
     }
-    function blocoPdf(nome) {
+    // ---------- login do PDF corrigido à mão (st.pdfCorrecoes) ----------
+    // A correção vale POR CIMA do que foi lido: st.pdf continua com a leitura do arquivo. Tudo que usa os
+    // valores do PDF (prestações, conferência, imagem, relatórios, Início) passa por pdfCorrigido().
+    // Só vale no mesmo PDF (idPdf), enquanto a leitura do login for a mesma de quando foi feita (lido) e o login
+    // aparecer uma vez só no bloco. Trocar o PDF e começar a semana nova apagam as correções. O TOTAL BANCA nunca é corrigido.
+    const chaveLogin = (bloco, login) => up(bloco) + '|' + up(login);
+    const lidoDe = l => ({ producao: Math.round(Number(l.producao) || 0), liquido: Math.round(Number(l.liquido) || 0) });
+    // De qual PDF é a correção: TOTAL BANCA + "gerado em" (como o aviso de PDF repetido) + o que foi lido.
+    // A página antiga (aberta antes de publicar esta versão) não conhece st.pdfCorrecoes: não apaga ao trocar o
+    // PDF nem ao começar a semana nova. Presa ao PDF, a correção de um PDF nunca vale em outro.
+    function idPdf() {
+      if (!st.pdf) return '';
+      let n = 0, p = 0, q = 0;
+      for (const ls of Object.values(st.pdf)) for (const l of (ls || [])) { const x = lidoDe(l); n++; p += x.producao; q += x.liquido; }
+      const tb = st.totalBanca || {};
+      return [tb.producao, tb.liquido, (st.pdfMeta && st.pdfMeta.gerado) || '', n, p, q].join('|');
+    }
+    function correcaoVale(c, l, id) {
+      if (!c || typeof c !== 'object' || !Number.isInteger(c.producao) || !Number.isInteger(c.liquido) || c.producao < 0 || !c.lido) return false;
+      if (c.pdf !== (id === undefined ? idPdf() : id)) return false;
+      const lido = lidoDe(l);
+      return c.lido.producao === lido.producao && c.lido.liquido === lido.liquido;
+    }
+    function contagemLogins() {             // "BLOCO|LOGIN" → quantas vezes aparece no PDF
+      const n = {};
+      for (const [b, ls] of Object.entries(st.pdf || {})) for (const l of (ls || [])) { const k = chaveLogin(b, l.login); n[k] = (n[k] || 0) + 1; }
+      return n;
+    }
+    // st.pdf com as correções aplicadas (cópia; sem correção devolve o próprio st.pdf)
+    function pdfCorrigido() {
       if (!st.pdf) return null;
-      const k = Object.keys(st.pdf).find(b => up(b) === up(nome));
-      return k ? { nome: k, logins: st.pdf[k] } : null;
+      const cor = st.pdfCorrecoes || {};
+      if (!Object.keys(cor).length) return st.pdf;
+      const n = contagemLogins(), id = idPdf(), out = {};
+      for (const [b, ls] of Object.entries(st.pdf)) {
+        out[b] = (ls || []).map(l => {
+          const k = chaveLogin(b, l.login), c = cor[k];
+          return n[k] === 1 && correcaoVale(c, l, id) ? Object.assign({}, l, { producao: c.producao, liquido: c.liquido }) : l;
+        });
+      }
+      return out;
+    }
+    function blocoPdf(nome) {
+      const P = pdfCorrigido();
+      if (!P) return null;
+      const k = Object.keys(P).find(b => up(b) === up(nome));
+      return k ? { nome: k, logins: P[k] } : null;
+    }
+    // Um login que veio no PDF: { chave, bloco, login, lido, atual, corrigido, repetido, em } ou null
+    function loginPdf(bloco, login) {
+      if (!st.pdf) return null;
+      const achados = [];
+      for (const b of Object.keys(st.pdf)) if (up(b) === up(bloco)) for (const l of (st.pdf[b] || [])) if (up(l.login) === up(login)) achados.push({ b, l });
+      if (!achados.length) return null;
+      const { b, l } = achados[0], k = chaveLogin(b, l.login), c = (st.pdfCorrecoes || {})[k];
+      const lido = lidoDe(l), vale = achados.length === 1 && correcaoVale(c, l);
+      return { chave: k, bloco: b, login: String(l.login ?? ''), lido, atual: vale ? { producao: c.producao, liquido: c.liquido } : clone(lido),
+        corrigido: vale, repetido: achados.length > 1, em: vale && c.em ? c.em : null };
+    }
+    // As correções que valem agora, na ordem do PDF
+    function correcoesPdf() {
+      const out = [], vistos = new Set();
+      if (!st.pdf || !Object.keys(st.pdfCorrecoes || {}).length) return out;
+      for (const [b, ls] of Object.entries(st.pdf)) for (const l of (ls || [])) {
+        const k = chaveLogin(b, l.login);
+        if (vistos.has(k) || !st.pdfCorrecoes[k]) continue;
+        vistos.add(k);
+        const x = loginPdf(b, l.login);
+        if (x && x.corrigido) out.push(x);
+      }
+      return out;
+    }
+    // Confere os dois valores digitados (venda = Entradas, nunca negativa; líquido = Saldo Colaborador, pode ser negativo)
+    function lerCorrecao(bloco, login, vendaTxt, liquidoTxt) {
+      if (!st.pdf) return { erro: 'Importe o PDF da semana antes de corrigir um login.' };
+      const x = loginPdf(bloco, login);
+      if (!x) return { erro: 'Esse login não veio no PDF desta semana. Só dá para corrigir um login que está no PDF.' };
+      if (x.repetido) return { erro: `O login ${x.login || '(sem nome)'} aparece mais de uma vez no bloco ${x.bloco} do PDF. Não dá para corrigir só um deles.` };
+      if (!String(vendaTxt ?? '').trim() || !String(liquidoTxt ?? '').trim()) return { erro: 'Preencha a venda e o líquido (use 0,00 se for zero).' };
+      const producao = lerValor(vendaTxt), liquido = lerValor(liquidoTxt);
+      if (Number.isNaN(producao)) return { erro: 'Venda inválida. Use, por exemplo, 1.500,00' };
+      if (producao < 0) return { erro: 'A venda não pode ser negativa.' };
+      if (Number.isNaN(liquido)) return { erro: 'Líquido inválido. Use, por exemplo, 1.500,00 ou -150,00' };
+      return { x, producao, liquido };
+    }
+    // Guarda (ou tira) a correção do login. Igual ao lido = volta ao lido (a correção sai).
+    function aplicarCorrecao(x, producao, liquido) {
+      const voltou = producao === x.lido.producao && liquido === x.lido.liquido;
+      if (voltou) delete st.pdfCorrecoes[x.chave];
+      else st.pdfCorrecoes[x.chave] = { producao, liquido, lido: clone(x.lido), pdf: idPdf(), em: agoraIso() };
+      return voltou;
+    }
+    function corrigirLoginPdf(bloco, login, vendaTxt, liquidoTxt) {
+      if (travada()) return erroTravada();
+      const v = lerCorrecao(bloco, login, vendaTxt, liquidoTxt);
+      if (v.erro) return v;
+      const { x, producao, liquido } = v, antes = clone(x.atual), depois = { producao, liquido };
+      const base = { bloco: x.bloco, login: x.login, lido: clone(x.lido), antes, depois };
+      if (producao === antes.producao && liquido === antes.liquido) return Object.assign({ ok: true, igual: true, voltou: false }, base);
+      const voltou = aplicarCorrecao(x, producao, liquido);
+      analisarPdf();
+      return Object.assign({ ok: true, igual: false, voltou }, base);
+    }
+    function voltarLoginLido(bloco, login) {
+      if (travada()) return erroTravada();
+      const x = loginPdf(bloco, login);
+      if (!x) return { erro: 'Esse login não veio no PDF desta semana.' };
+      const base = { bloco: x.bloco, login: x.login, lido: clone(x.lido), antes: clone(x.atual), depois: clone(x.lido) };
+      if (!(st.pdfCorrecoes || {})[x.chave]) return Object.assign({ ok: true, igual: true, voltou: false }, base);
+      delete st.pdfCorrecoes[x.chave];
+      analisarPdf();
+      return Object.assign({ ok: true, igual: !x.corrigido, voltou: true }, base);
+    }
+    // Como ficaria com a correção (sem gravar nada): { erro } ou { lido, depois, info, cobs:[{id, nome, antes, depois}], semDono }
+    function simularCorrecaoPdf(bloco, login, vendaTxt, liquidoTxt) {
+      const v = lerCorrecao(bloco, login, vendaTxt, liquidoTxt);
+      if (v.erro) return v;
+      const { x, producao, liquido } = v;
+      const antes = calcular(), cor0 = st.pdfCorrecoes, info0 = st.pdfInfo;
+      let depois, info;
+      try {
+        st.pdfCorrecoes = Object.assign({}, cor0);
+        aplicarCorrecao(x, producao, liquido);
+        info = analisarPdf();
+        depois = calcular();
+      } finally { st.pdfCorrecoes = cor0; st.pdfInfo = info0; }
+      const cobs = depois.cobs.map(c => { const a = antes.cobs.find(y => y.id === c.id); return { id: c.id, nome: c.nome, antes: a ? a.total : 0, depois: c.total }; })
+        .filter(c => c.antes !== c.depois);
+      const semDono = !st.gerentes.some(g => g.ativo !== false && loginsDoGerente(g).some(l => chaveLogin(l.bloco, l.login) === x.chave));
+      return { ok: true, lido: clone(x.lido), atual: clone(x.atual), depois: { producao, liquido }, info: info ? { confere: info.confere, diferenca: info.diferenca } : null, cobs, semDono };
     }
     function loginsDoGerente(g) {
       const out = [];
@@ -206,6 +450,7 @@
     function importarPdf(pdf, totalBanca, meta) {
       if (travada()) return erroTravada();
       st.pdf = clone(pdf);
+      st.pdfCorrecoes = {};          // PDF novo: as correções feitas à mão no anterior não valem mais
       st.totalBanca = clone(totalBanca);
       st.pdfMeta = meta || null;
       return analisarPdf();
@@ -221,7 +466,7 @@
       }
       let somaPdf = 0, somaAtribuida = 0;
       const naoAtribuidos = [], duplicados = [], semCadastro = [], mapeados = [];
-      for (const [bloco, logins] of Object.entries(st.pdf)) {
+      for (const [bloco, logins] of Object.entries(pdfCorrigido())) {      // com as correções feitas à mão
         const gsAtivos = st.gerentes.filter(g => g.ativo !== false && fontesDe(g).some(f => up(f.bloco) === up(bloco)));
         const gsTodos = st.gerentes.filter(g => fontesDe(g).some(f => up(f.bloco) === up(bloco)));
         const movBloco = logins.some(l => l.liquido || l.producao);
@@ -291,10 +536,18 @@
         .concat((l.avulsas || []).map(a => ({ nome: a.nome, valor: a.valor, abateBase: a.abateBase, origem: 'avulsa' })));
       return { semana: st.semana, logins: loginsDoGerente(g), acrescimos, despesas };
     }
+    // O que entra no cálculo: os dados da semana com o valor da despesa fixa trocado só nesta semana
+    // (lanc.despesasValor[nome], centavos). dadosSemana continua com o valor do cadastro (a conferência
+    // de "despesa fixa igual" da importação compara com ele).
+    function dadosCalculo(g) {
+      const d = dadosSemana(g), dv = lanc(g.id).despesasValor || {};
+      d.despesas = d.despesas.map(x => (x.origem !== 'avulsa' && dv[x.nome] > 0 ? Object.assign({}, x, { valor: dv[x.nome] }) : x));
+      return d;
+    }
 
     function calcular() {
       const res = {};
-      for (const g of ativos()) res[g.id] = M.calcularGerencia(cfgMotor(g), dadosSemana(g), ARR);
+      for (const g of ativos()) res[g.id] = M.calcularGerencia(cfgMotor(g), dadosCalculo(g), ARR);
       const cobs = [], emRede = new Set();
       for (const r of st.redes) {
         const ger = r.gerencias.filter(id => res[id]);
@@ -348,7 +601,7 @@
     }
     function zerarCampo(gid, campo) { if (travada()) return erroTravada(); delete lanc(gid)[campo]; return { ok: true }; }
     function voltarAutomatico(gid) { if (travada()) return erroTravada(); delete lanc(gid).semanaPassada; return { ok: true }; }
-    function previewGerente(g) { return M.calcularGerencia(cfgMotor(g), dadosSemana(g), ARR); }
+    function previewGerente(g) { return M.calcularGerencia(cfgMotor(g), dadosCalculo(g), ARR); }
     function setDivida(cobId, texto) {
       if (travada()) return erroTravada();
       const v = lerValor(texto);
@@ -372,6 +625,42 @@
       off[nome] = !off[nome];
       return { ok: true };
     }
+    // Despesa fixa com outro valor só nesta semana (a semana nova volta ao do cadastro).
+    // Texto vazio ou igual ao do cadastro → volta ao do cadastro. Para zerar, continua o "não cobrar".
+    function setDespesaValor(gid, nome, texto) {
+      if (travada()) return erroTravada();
+      const g = gerente(gid);
+      if (!g || g.ativo === false) return { erro: 'Gerente não encontrado ou inativo.' };
+      const d = M.despesasDaSemana(g, st.semana).find(x => x.nome === nome && x.valor);
+      if (!d) return { erro: 'Essa despesa fixa não entra nesta semana.' };
+      const l = lanc(gid);
+      const volta = () => { if (l.despesasValor) { delete l.despesasValor[nome]; if (!Object.keys(l.despesasValor).length) delete l.despesasValor; } };
+      if (!String(texto ?? '').trim()) { volta(); return { ok: true, voltou: true }; }
+      const v = lerValor(texto);
+      if (Number.isNaN(v)) return { erro: 'Valor inválido. Use, por exemplo, 1.500,00' };
+      if (v <= 0) return { erro: 'O valor precisa ser maior que zero. Para não cobrar nesta semana, desmarque a despesa.' };
+      if (v === d.valor) { volta(); return { ok: true, voltou: true }; }
+      (l.despesasValor = l.despesasValor || {})[nome] = v;
+      return { ok: true, valor: v };
+    }
+    function voltarDespesaCadastro(gid, nome) { return setDespesaValor(gid, nome, ''); }
+    // Corrige uma despesa avulsa já lançada (mesmas regras do addDespesasAvulsas)
+    function editarDespesaAvulsa(gid, id, dados) {
+      if (travada()) return erroTravada();
+      const g = gerente(gid);
+      if (!g || g.ativo === false) return { erro: 'Gerente não encontrado ou inativo.' };
+      const a = (lanc(gid).avulsas || []).find(x => String(x.id) === String(id));
+      if (!a) return { erro: 'Despesa não encontrada.' };
+      const x = dados || {};
+      const nome = textoCelula(x.nome);
+      if (!nome) return { erro: 'Informe a descrição da despesa.' };
+      const v = Number.isInteger(x.valorCent) ? x.valorCent : lerValor(x.valor);
+      if (Number.isNaN(v) || v <= 0) return { erro: 'Valor da despesa precisa ser maior que zero.' };
+      a.nome = nome; a.valor = v;
+      // gerente que ganha direto no líquido: despesa não desconta da base
+      a.abateBase = !!x.abate && (g.supervisor || {}).base !== 'liquido';
+      return { ok: true, despesa: clone(a) };
+    }
     function addDespesaAvulsa(gid, nome, texto, abateBase) {
       if (travada()) return erroTravada();
       const v = lerValor(texto);
@@ -384,6 +673,275 @@
       if (travada()) return erroTravada();
       lanc(gid).avulsas = (lanc(gid).avulsas || []).filter(a => a.id !== id);
       return { ok: true };
+    }
+    // Várias despesas avulsas de uma vez (bloco "+ Ajuste" ou planilha do Excel).
+    // itens: [{ gid, nome, valor (texto "1.234,56") ou valorCent (centavos), abate, linha }]
+    // Confere TODAS antes: com qualquer erro, nada muda.
+    function addDespesasAvulsas(itens) {
+      if (travada()) return erroTravada();
+      const lista = (Array.isArray(itens) ? itens : []).filter(Boolean);
+      if (!lista.length) return { erro: 'Nenhuma despesa para adicionar.' };
+      if (lista.length > MAX_LINHAS_PLANILHA) return { erro: `No máximo ${MAX_LINHAS_PLANILHA} despesas de uma vez.` };
+      const prontas = [];
+      for (const x of lista) {
+        const msg = t => (x.linha ? `Linha ${x.linha}: ${t}` : t[0].toUpperCase() + t.slice(1));
+        const g = gerente(x.gid);
+        if (!g || g.ativo === false) return { erro: msg('gerente não encontrado ou inativo.') };
+        const nome = textoCelula(x.nome);
+        if (!nome) return { erro: msg('informe a descrição da despesa.') };
+        const v = Number.isInteger(x.valorCent) ? x.valorCent : lerValor(x.valor);
+        if (Number.isNaN(v) || v <= 0) return { erro: msg('o valor da despesa precisa ser maior que zero.') };
+        // gerente que ganha direto no líquido: despesa não desconta da base (a tela nem deixa marcar)
+        prontas.push({ gid: g.id, nome, valor: v, abateBase: !!x.abate && (g.supervisor || {}).base !== 'liquido' });
+      }
+      for (const p of prontas) (lanc(p.gid).avulsas = lanc(p.gid).avulsas || []).push({ id: ++st.seq, nome: p.nome, valor: p.valor, abateBase: p.abateBase });
+      return { ok: true, n: prontas.length, total: prontas.reduce((t, p) => t + p.valor, 0), gerentes: [...new Set(prontas.map(p => p.gid))] };
+    }
+    // Já existe nesta semana uma despesa igual (mesma descrição e valor) para o gerente?
+    // 'avulsa' (lançada) | 'fixa' (do cadastro, já entra na semana) | null
+    function qualJaLancada(gid, nome, valor) {
+      const k = chaveNome(nome), g = gid ? gerente(gid) : null;
+      if (!g || !k) return null;
+      const igual = d => chaveNome(d.nome) === k && d.valor === valor;
+      if ((lanc(gid).avulsas || []).some(igual)) return 'avulsa';
+      // fixa: igual ao valor do cadastro ou ao valor só desta semana (S12, lanc.despesasValor)
+      const fixa = d => d.origem !== 'avulsa' && igual(d);
+      return dadosSemana(g).despesas.some(fixa) || dadosCalculo(g).despesas.some(fixa) ? 'fixa' : null;
+    }
+    function despesaJaLancada(gid, nome, valor) { return !!qualJaLancada(gid, nome, valor); }
+    // Acha o gerente (ativo) pelo nome escrito na planilha: nome ou bloco do PDF → exato;
+    // login do PDF → "pelo login"; começo do nome → "confira". Dois gerentes possíveis → nenhum (escolher na lista).
+    function acharGerentePlanilha(texto) {
+      const c = chaveNome(texto);
+      if (c.length < 2) return null;
+      const gs = ativos();
+      const pega = (lista, como) => { const ids = [...new Set(lista.map(g => g.id))]; return ids.length === 1 ? { gid: ids[0], como } : ids.length > 1 ? { ambiguo: ids } : null; };
+      const exato = gs.filter(g => [g.nome, g.blocoPdf].concat((g.extrasPdf || []).map(x => x.bloco)).some(n => chaveNome(n) === c));
+      if (exato.length) return pega(exato, 'exato');
+      const porLogin = gs.filter(g => [].concat(g.loginsPdf || [], (g.logins || []).map(l => (l && typeof l === 'object' ? l.login : l))).some(n => chaveNome(n) === c));
+      if (porLogin.length) return pega(porLogin, 'login');
+      if (c.length < 4) return null;
+      const parecido = gs.filter(g => { const n = chaveNome(g.nome); return n.length >= 4 && (n.startsWith(c) || c.startsWith(n)); });
+      return parecido.length ? pega(parecido, 'parecido') : null;
+    }
+    // Lê as linhas de uma planilha de despesas → prévia (não grava nada).
+    // linhas: [[células]] (Excel: sheet_to_json header:1; colado: linhasDeTexto).
+    // op.gerenteFixo: id do gerente (bloco do ajuste dele) — a coluna de gerente vira opcional.
+    // op.primeiraLinha: número (no Excel) da primeira linha recebida, para as mensagens "Linha N".
+    // Cada linha: { n, gerenteTexto, gid, como ('exato'|'login'|'parecido'|'cima'|'fixo'), ambiguo, nome,
+    //               valorCent, valorTexto, abate, erro, outroGerente, jaExiste, jaFixa, confiraValor }
+    // op.ocultas: Set com os índices (em linhas) das linhas ocultas no Excel — ficam de fora.
+    function lerPlanilhaDespesas(linhas, op = {}) {
+      const fixo = op.gerenteFixo ? gerente(op.gerenteFixo) : null;
+      const base = Number.isInteger(op.primeiraLinha) && op.primeiraLinha > 0 ? op.primeiraLinha : 1;
+      const rows = (Array.isArray(linhas) ? linhas : []).map(r => (Array.isArray(r) ? r : [r]));
+      const temDinheiro = r => r.some(c => { const v = valorCelula(c); return v !== null && !Number.isNaN(v) && v > 0; });
+      // cabeçalho: uma das 10 primeiras linhas com 2+ títulos conhecidos (valor ou descrição entre eles) e sem dinheiro
+      let cab = -1, empateValor = [], colData = -1, redeValor = [], redeQtd = [], redeGer = [], redeTit = [];
+      const col = {}, peso = {};
+      for (let i = 0, vistas = 0; i < rows.length && vistas < 10 && cab < 0; i++) {
+        if ((op.ocultas && op.ocultas.has(i)) || !rows[i].some(c => textoCelula(c) !== '' || typeof c === 'number')) continue;
+        vistas++;
+        const tipos = rows[i].map(tipoCabecalho), achados = tipos.filter(Boolean);
+        if (achados.length >= 2 && (achados.includes('valor') || achados.includes('desc')) && !temDinheiro(rows[i])) {
+          cab = i;
+          let temQtd = rows[i].some((c, j) => { const k = semAcento(c); return QTD_TITULO.test(k) || (tipos[j] === 'valor' && !/TOTAL/.test(k) && POR_UNIDADE.test(k)); });
+          // coluna oculta no Excel (op.colunasOcultas) só vale se não houver outra visível do mesmo tipo
+          const pesoCol = (t, j) => pesoCabecalho(t, rows[i][j], temQtd) - (op.colunasOcultas && op.colunasOcultas.has(j) ? 10 : 0);
+          const escolher = () => tipos.forEach((t, j) => { if (!t) return; const p = pesoCol(t, j); if (col[t] === undefined || p > peso[t]) { col[t] = j; peso[t] = p; } });
+          escolher();
+          // [F1] o TOTAL ganhou pela coluna de quantidade (KM, DIAS, HORAS…), mas numa linha ele não é QTD × VALOR
+          // (hodômetro, dia da semana, total acumulado): não é o total da linha — volta a empatar com o VALOR
+          const jqs = rows[i].some(c => /^(QTD|QTDE|QUANT(?!IA))|UNIT/.test(semAcento(c))) ? [] : rows[i].map((c, j) => (QTD_TITULO.test(semAcento(c)) ? j : -1)).filter(j => j >= 0), jq = jqs.length ? jqs[0] : -1;
+          const nr = c => (typeof c === 'number' ? c : ehDinheiro(c) ? valorCelula(c) / 100 : NaN);
+          const nq = c => (typeof c === 'number' ? c : parseFloat(String(c ?? '').replace(/\./g, '').replace(',', '.')));
+          const naoBate = r => !r.some(c => typeof c === 'string' && ehTotal(c)) && r[jq] !== '' && r[jq] !== undefined && r[jq] !== null
+            && tipos.some((t, j) => { if (t !== 'valor' || j === col.valor || pesoCol(t, j) < 1) return false; const v = nr(r[j]), tt = nr(r[col.valor]); return v > 0 && tt > 0 && v !== tt && !(Math.abs(nq(r[jq]) * v - tt) <= Math.max(0.05, tt / 100)); });
+          const dados = rows.slice(i + 1).filter((r, k) => !(op.ocultas && op.ocultas.has(i + 1 + k)));
+          const bate = r => !r.some(c => typeof c === 'string' && ehTotal(c)) && !tipos.some((t, j) => t === 'valor' && j !== col.valor && pesoCol(t, j) >= 1 && nr(r[j]) > 0 && Math.abs(nr(r[j]) - nr(r[col.valor])) < 0.005) && jqs.some(q => { const x = nq(r[q]); return x > 0 && tipos.some((t, j) => { if (t !== 'valor' || j === col.valor || (op.colunasOcultas && op.colunasOcultas.has(j))) return false; const v = nr(r[j]), tt = nr(r[col.valor]); return v > 0 && tt > 0 && v !== tt && Math.abs(x * v - tt) <= Math.max(0.05, tt / 100); }); });
+          if (peso.valor === 3 && jq >= 0 && dados.some(naoBate) && !dados.some(bate)) { temQtd = false; for (const t in col) delete col[t]; escolher(); }
+          // [F1/F2] outra coluna de valor com o mesmo peso: a linha em que ela tem outro número pede "confira o valor"
+          empateValor = tipos.map((t, j) => (t === 'valor' && j !== col.valor && pesoCol(t, j) === peso.valor ? j : -1)).filter(j => j >= 0);
+          // [rede] as outras colunas de valor / de gerente visíveis e as de quantidade: servem só para AVISAR (nunca mudam o valor)
+          const visivel = j => !(op.colunasOcultas && op.colunasOcultas.has(j));
+          // (o par explícito do valor final não avisa: PREVISTO / BRUTO / SOLICITADO / DESCONTO ao lado do PAGO / LÍQUIDO / APROVADO;
+          //  com PAGO / APROVADO / EFETIVO, também o VALOR sem nada; LÍQUIDO ao lado de DESPESA avisa sempre)
+          const kEsc = col.valor !== undefined ? semAcento(rows[i][col.valor]) : '';
+          const ehFinal = VALOR_FINAL.test(kEsc) && !NAO_FINAL.test(kEsc), finalForte = ehFinal && /PAGO|APROVADO|EFETIVO/.test(kEsc);
+          const parDoFinal = j => { const k2 = semAcento(rows[i][j]); return (ehFinal && /PREVIST|ORCAD|SOLICITAD|BRUT|ESTIMAD|DESCONTO|ABATIMENTO|ACRESC|JUROS|MULTA/.test(k2)) || (finalForte && /^(VALOR|VLR|VL)\.?\s*(\(?\s*(EM\s+)?R\$\s*\)?)?$/.test(k2)); };
+          // (com o escolhido de título DESPESA / GASTO, VENDAS / SALDO / ACUMULADO / COMISSÃO não avisam: nunca são a despesa da linha;
+          //  com LÍQUIDO / PAGO escolhido continuam avisando: o líquido sai das vendas, o pago pode ser o acerto do cambista)
+          const escDespesa = /DESP|GAST/.test(kEsc) && !ehFinal;
+          const naoDespesa = j => escDespesa && /VEND|SALDO|ACUMUL|COMISS/.test(semAcento(rows[i][j]));
+          redeValor = tipos.map((t, j) => (t === 'valor' && j !== col.valor && visivel(j) && !parDoFinal(j) && !naoDespesa(j) ? j : -1)).filter(j => j >= 0);
+          // (QT / QT. / UN / UND / UNID. também são quantidade aqui: só para a conta QTD × preço = valor)
+          redeQtd = rows[i].map((c, j) => (tipos[j] !== 'valor' && typeof c === 'string' && (QTD_TITULO.test(semAcento(c)) || /^(QTS?|UNID(ADES?)?|UND|UN)\b/.test(semAcento(c))) ? j : -1)).filter(j => j >= 0);
+          // (coluna DESPESA / GASTO / CUSTO / PAGO que o título não marca como valor — "DESPESAS" sem R$ — e que tem número: também avisa)
+          redeTit = rows[i].map((c, j) => { const k2 = semAcento(c); return tipos[j] !== 'valor' && j !== col.gerente && visivel(j) && typeof c === 'string' && /DESPESA|GASTO|CUSTO|\bPAGO\b/.test(k2) && !/DESCR|HISTORICO|TIPO|CATEGORIA|^N[º°O.]?\s|^COD|NUMERO|CENTRO|\bC\.?\s*C\b|\bID\b|\bN[º°]|%|^(MES|ANO|PARCELAS?)\b/.test(k2) && !NAO_VALOR.test(k2) && !QTD_TITULO.test(k2) && !POR_UNIDADE.test(k2) ? j : -1; }).filter(j => j >= 0);
+          redeGer = tipos.map((t, j) => (t === 'gerente' && j !== col.gerente && visivel(j) ? j : -1)).filter(j => j >= 0);
+          // [F5] a data da despesa: DATA DE PAGAMENTO ganha das outras; DATA DE VENCIMENTO não é a data da despesa
+          const datas = rows[i].map((c, j) => (typeof c === 'string' && /^DATA\b/.test(semAcento(c)) && !/VENC|VCTO|PREVIS|LIMITE|PRAZO/.test(semAcento(c)) ? j : -1)).filter(j => j >= 0);
+          colData = datas.find(j => /PAG|PGTO/.test(semAcento(rows[i][j]))) ?? datas[0] ?? -1;
+        }
+      }
+      // valor sem título conhecido: a última célula que parece dinheiro ("535,00"); sem nenhuma, a última com número
+      const acharValor = (r, usadas) => {
+        const cand = [];
+        r.forEach((c, j) => { if (!usadas.has(j) && ehDinheiro(c) && !ehSimNaoTexto(c)) cand.push(j); });
+        const din = cand.filter(j => pareceDinheiro(r[j]));
+        if (!din.length) return cand.length ? cand[cand.length - 1] : -1;
+        const jd = din[din.length - 1], maior = cand.filter(j => j > jd && Math.abs(valorCelula(r[j])) > Math.abs(valorCelula(r[jd])));
+        return maior.length ? maior[maior.length - 1] : jd;
+      };
+      // colunas que o título já explica (e DATA / QTD / Nº RECIBO)
+      const usadasCab = new Set(Object.values(col));
+      if (cab >= 0) rows[cab].forEach((c, j) => { if (typeof c === 'string' && NAO_VALOR.test(semAcento(c))) usadasCab.add(j); });
+      // [F7] título do valor desconhecido ("Gasto", "Pago"): o valor é a ÚNICA coluna com números na planilha toda
+      // (com duas — "Nº" e "Gasto" —, não adivinha em nenhuma linha, nem na que tem o gasto vazio)
+      let colSemTitulo = -1;
+      if (cab >= 0 && col.valor === undefined) {
+        const comNumero = new Set();
+        for (let i = cab + 1; i < rows.length; i++) {
+          const r = rows[i];
+          if (op.ocultas && op.ocultas.has(i)) continue;
+          if ((col.gerente !== undefined && ehTotal(textoCelula(r[col.gerente]))) || (col.desc !== undefined && ehTotal(textoCelula(r[col.desc])))) continue;
+          r.forEach((c, j) => { if (!usadasCab.has(j) && ehDinheiro(c) && !ehSimNaoTexto(c)) comNumero.add(j); });
+        }
+        if (comNumero.size === 1) colSemTitulo = [...comNumero][0];
+      }
+      // [F5] data da linha (coluna DATA) fora desta semana (com 1 dia de folga por causa do fuso)
+      const dataDe = c => {
+        if (Object.prototype.toString.call(c) === '[object Date]') return Number.isNaN(c.getTime()) ? null : `${c.getFullYear()}-${pad2(c.getMonth() + 1)}-${pad2(c.getDate())}`;
+        const m = /^(\d{1,2})[/.-](\d{1,2})(?:[/.-](\d{2}|\d{4}))?$/.exec(textoCelula(c));
+        if (!m) return null;
+        const ref = Number(st.semana.ini.slice(0, 4)), mes = Number(m[2]), dia = Number(m[1]);
+        if (mes < 1 || mes > 12 || dia < 1 || dia > 31) return null;
+        const anos = m[3] ? [m[3].length === 2 ? 2000 + Number(m[3]) : Number(m[3])] : [ref - 1, ref, ref + 1];
+        const iso = anos.map(a => `${a}-${pad2(mes)}-${pad2(dia)}`).sort((a, b) => Math.abs(new Date(a) - new Date(st.semana.ini)) - Math.abs(new Date(b) - new Date(st.semana.ini)))[0];
+        return iso;
+      };
+      // [F8] sem título: o "1"/"0" do fim só é a coluna DESCONTA se nenhuma linha tiver outro número inteiro (4, 100) nessa ponta
+      const ultCel = r => r.reduce((u, c, j) => (textoCelula(c) !== '' || typeof c === 'number' ? j : u), -1);
+      // (só na mesma coluna em que as outras linhas têm o 1/0; a linha de TOTAL não conta)
+      const fimNum = r => { const u = ultCel(r); return u > 0 && ehDinheiro(r[u - 1]) && !ehSimNaoTexto(r[u - 1]) && !r.some(c => typeof c === 'string' && ehTotal(c)) ? u : -1; };
+      const colZeroUm = new Set(rows.map(r => { const u = fimNum(r); return u >= 0 && ehZeroUm(r[u]) ? u : -1; }).filter(u => u >= 0));
+      const fimQuantidade = cab < 0 && rows.some(r => !r.some(c => typeof c === 'string' && ehTotal(c)) && [...colZeroUm].some(u => ehDinheiro(r[u - 1]) && !ehSimNaoTexto(r[u - 1]) && /^\d+$/.test(textoCelula(r[u])) && !ehZeroUm(r[u])));
+      const foraDaSemana = iso => !!iso && (iso < somarDias(st.semana.ini, -1) || iso > somarDias(st.semana.fim || somarDias(st.semana.ini, 6), 1));
+      const saida = [];
+      let ignoradas = 0, cortadas = 0, ultimoGer = null, ultimoGerJ = -1;
+      const somaGer = {};      // [F11] soma das linhas de cada gerente desde o último total
+      for (let i = cab + 1; i < rows.length; i++) {
+        const r = rows[i], n = base + i;
+        if (op.ocultas && op.ocultas.has(i)) {      // oculta / filtrada no Excel: fica de fora, mas o gerente dela vale para as de baixo
+          const t = cab >= 0 && col.gerente !== undefined ? textoCelula(r[col.gerente]) : '';
+          if (t && !ehTotal(t)) { const a = acharGerentePlanilha(t); ultimoGer = a && a.gid ? a.gid : null; }
+          continue;
+        }
+        if (!r.some(c => textoCelula(c) !== '' || typeof c === 'number')) { if (!r.quebra) ultimoGer = null; continue; }   // linha vazia [F4]: fecha o bloco do gerente de cima
+        if (saida.length >= MAX_LINHAS_PLANILHA) { cortadas++; continue; }
+        let gerTxt = '', desc = '', vCel, abate = false, semColValor = false, confira = false, gerJ = -1, conflito = false;
+        if (cab >= 0) {
+          gerTxt = col.gerente !== undefined ? textoCelula(r[col.gerente]) : '';
+          gerJ = col.gerente !== undefined ? col.gerente : -1;
+          desc = col.desc !== undefined ? textoCelula(r[col.desc]) : '';
+          vCel = col.valor !== undefined ? r[col.valor] : undefined;
+          if (col.abate !== undefined) abate = ehSim(r[col.abate]);
+          // título que o sistema não conhece ("Vlr pago", "Obs."): procura o valor / a descrição na própria linha
+          const usadas = new Set(usadasCab);
+          if (col.valor === undefined) {
+            if (colSemTitulo >= 0 && ehDinheiro(r[colSemTitulo]) && !ehSimNaoTexto(r[colSemTitulo])) { vCel = r[colSemTitulo]; usadas.add(colSemTitulo); } else semColValor = true;
+          } else if (empateValor.length) {      // [F1/F2] outra coluna de valor (mesmo peso) com outro número
+            confira = empateValor.some(j => { const v = valorCelula(r[j]); return v !== null && !Number.isNaN(v) && v > 0 && v !== valorCelula(vCel); });
+          }
+          // [rede] qualquer outra coluna de valor com OUTRO número na linha pede "confira o valor" (o valor escolhido não muda),
+          // a não ser que o escolhido seja QTD × essa coluna (litros × preço do litro = total da linha)
+          const vEsc = col.valor !== undefined ? valorCelula(vCel) : null;
+          if (!confira && vEsc !== null && !Number.isNaN(vEsc) && vEsc > 0) {
+            const qtd = c => (typeof c === 'number' ? c : parseFloat(String(c ?? '').replace(/\./g, '').replace(',', '.')));
+            confira = redeValor.some(j => {
+              const v = valorCelula(r[j]);
+              if (v === null || Number.isNaN(v) || v <= 0 || v === vEsc) return false;
+              return !redeQtd.some(q => { const x = qtd(r[q]); return x > 0 && Math.abs(x * v - vEsc) <= Math.max(5, vEsc / 100); });
+            }) || redeTit.some(j => { const c = r[j]; if (ehZeroUm(c) || !(typeof c === 'number' || /^\s*(R\$\s*)?[\d.]+(,\d{1,2})?\s*$/.test(String(c ?? '')))) return false; const v = valorCelula(c); return v !== null && !Number.isNaN(v) && v > 0 && v !== vEsc; });
+          }
+          // [rede] na importação, outra coluna de gerente com o nome / login de OUTRO gerente: "confira o gerente"
+          if (!fixo && gerTxt && redeGer.length) {
+            const g0 = acharGerentePlanilha(gerTxt);
+            conflito = !!(g0 && g0.gid) && redeGer.some(j => { const t2 = textoCelula(r[j]); const a2 = t2 ? acharGerentePlanilha(t2) : null; return !!(a2 && a2.gid && /^(exato|login)$/.test(a2.como) && a2.gid !== g0.gid); });
+          }
+          if (col.desc === undefined) desc = r.map((c, j) => (usadas.has(j) || c instanceof Date || ehDinheiro(c) ? '' : textoCelula(c))).filter(Boolean).join(' · ');
+        } else {
+          // sem cabeçalho (modelo GERENTE | DESCRIÇÃO | VALOR | SIM/NÃO, em qualquer ordem)
+          const usadas = new Set();
+          // "1"/"0" no fim da linha, depois de outro valor: é a coluna DESCONTA (1 = SIM)
+          const ult = ultCel(r);
+          const outros = r.filter((c, j) => j !== ult && ehDinheiro(c) && !ehSimNaoTexto(c)).length;
+          let flag = false;
+          if (!fimQuantidade && ult > 0 && outros && ehDinheiro(r[ult - 1]) && !ehSimNaoTexto(r[ult - 1]) && ehZeroUm(r[ult])) { abate = Number(r[ult]) === 1; usadas.add(ult); flag = true; }
+          let jv = acharValor(r, usadas);   // sem dinheiro válido: a última célula com algum número (mostra o erro)
+          for (let j = r.length - 1; j >= 0 && jv < 0; j--) if (!usadas.has(j) && /^(R\$)?\s*[-−]?[\d.,\s]*\d[\d.,\s]*$/.test(textoCelula(r[j]))) jv = j;
+          if (jv >= 0) { vCel = r[jv]; usadas.add(jv); }
+          confira = jv >= 0 && r.some((c, j) => !usadas.has(j) && ehDinheiro(c) && !ehSimNaoTexto(c));
+          if (!flag) for (let j = 1; j < r.length; j++) if (!usadas.has(j) && ehSimNaoTexto(r[j])) { abate = ehSim(r[j]); usadas.add(j); break; }
+          const textos = [];
+          for (let j = 0; j < r.length; j++) if (!usadas.has(j) && textoCelula(r[j])) textos.push(j);
+          const soGerente = !fixo && textos.length === 1 && (acharGerentePlanilha(r[textos[0]]) || {}).como === 'exato';
+          if (textos.length >= 2 || soGerente) {
+            // gerente: a célula com nome de gerente (o nome exato ganha do login [F10]); sem nenhuma, a primeira (fora do bloco de um gerente só)
+            const achou = textos.map((j, k) => ({ j, k, a: acharGerentePlanilha(r[j]) })).filter(x => x.a && (!fixo || x.a.como === 'exato' || (x.k === 0 && (x.a.gid || x.a.ambiguo))));
+            const ex = achou.find(x => x.a.como === 'exato');
+            // no bloco de um gerente, o nome / login dele na 1ª coluna ganha; na importação, nome exato e login de OUTRO gerente na linha: confira
+            let jg = ((fixo && achou.find(x => x.k === 0 && x.a.gid === fixo.id)) || ex || achou[0] || {}).j;
+            conflito = !fixo && !!ex && achou.some(x => x !== ex && /^(exato|login)$/.test(x.a.como) && x.a.gid !== ex.a.gid);
+            if (jg === undefined && !fixo) jg = textos[0];
+            if (jg !== undefined) { gerTxt = textoCelula(r[jg]); usadas.add(jg); gerJ = jg; }
+          }
+          const resto = r.map((c, j) => (usadas.has(j) ? '' : textoCelula(c))).filter(Boolean);
+          desc = resto.join(' · ');
+          if (vCel === undefined && resto.length === 1) {   // "aluguel 535,00" numa célula só
+            const m = resto[0].match(/^(.*?\S)\s*[:=–-]?\s*(R\$\s*)?(\d[\d.,]*)$/);
+            if (m && !Number.isNaN(lerValor(m[3]))) { desc = m[1].replace(/[\s:=–-]+$/, ''); vCel = m[3]; }
+          }
+        }
+        const vc = valorCelula(vCel);
+        // linha de total da planilha. [F11] Com o nome do gerente na linha, "Total Distribuidora" é despesa:
+        // só é total a palavra sozinha (TOTAL, SOMA…) ou quando o valor é a soma das linhas dele logo acima
+        const aG = gerTxt ? acharGerentePlanilha(gerTxt) : null;
+        const kG = aG && aG.gid ? aG.gid : gerTxt ? 'txt:' + chaveNome(gerTxt) : null;
+        if (ehTotal(gerTxt) || (!gerTxt ? ehTotal(desc) : ehTotalExato(desc) || (ehTotal(desc) && vc !== null && vc === (somaGer[kG] || 0)))) {
+          ignoradas++; delete somaGer[kG || ultimoGer]; ultimoGer = null; continue;      // [F4] o total fecha o bloco
+        }
+        const linha = { n, gerenteTexto: gerTxt, gid: null, como: null, ambiguo: null, nome: desc,
+          valorCent: vc === null || Number.isNaN(vc) ? null : vc, valorTexto: textoCelula(vCel), abate, erro: null, outroGerente: null, jaExiste: false, confiraValor: confira };
+        if (cab >= 0 && colData >= 0) { linha.data = dataDe(r[colData]); linha.foraSemana = foraDaSemana(linha.data); }   // [F5]
+        if (gerTxt && ehTotal(desc)) linha.pareceTotal = true;      // [F11] "Total Distribuidora" com gerente: entra na prévia, desmarcada
+        if (fixo) {
+          const a = aG;
+          if (a && a.gid && a.gid !== fixo.id) linha.outroGerente = a.gid;
+          else if (a && a.ambiguo && !a.ambiguo.includes(fixo.id)) { linha.outroGerente = a.ambiguo[0]; linha.erro = `é de outro gerente (${gerTxt})`; }
+          // [F3] gerente em branco (célula mesclada) logo abaixo de OUTRO gerente: é dele, não do bloco
+          else if (!gerTxt && ultimoGer && ultimoGer !== fixo.id && (cab >= 0 ? col.gerente !== undefined : ultimoGerJ === 0 && textoCelula(r[0]) === '')) linha.outroGerente = ultimoGer;
+          if (gerTxt) { ultimoGer = linha.outroGerente || (a && (a.gid === fixo.id || (a.ambiguo || []).includes(fixo.id)) ? fixo.id : null); ultimoGerJ = gerJ; }
+          linha.gid = fixo.id; linha.como = 'fixo';
+        } else if (gerTxt) {
+          const a = aG;
+          if (a && a.gid) { linha.gid = a.gid; linha.como = conflito && /^(exato|login)$/.test(a.como) ? 'parecido' : a.como; } else if (a && a.ambiguo) linha.ambiguo = a.ambiguo;
+          ultimoGer = a && a.gid ? a.gid : null;
+        } else if (cab >= 0 && col.gerente !== undefined && ultimoGer) {
+          linha.gid = ultimoGer; linha.como = 'cima';       // célula mesclada / em branco: gerente da linha de cima
+        }
+        if (!gerTxt && vc === null) ultimoGer = null;      // [F4] linha de seção ("DESPESAS DO ESCRITÓRIO"): fecha o bloco
+        if (linha.erro) { /* já tem o motivo */ }
+        else if (linha.outroGerente) linha.erro = ('é do gerente ' + ((gerente(linha.outroGerente) || {}).nome || '')).trim();
+        else if (!linha.nome) linha.erro = 'sem descrição';
+        else if (vc === null) linha.erro = semColValor ? 'sem valor: falta a coluna VALOR' : 'sem valor';
+        else if (Number.isNaN(vc)) linha.erro = 'valor inválido';
+        else if (vc <= 0) linha.erro = 'valor precisa ser maior que zero';
+        if (!linha.erro && linha.gid) { const ja = qualJaLancada(linha.gid, linha.nome, linha.valorCent); linha.jaExiste = !!ja; linha.jaFixa = ja === 'fixa'; }
+        { const kL = linha.outroGerente || linha.gid || kG; if (kL && linha.valorCent) somaGer[kL] = (somaGer[kL] || 0) + linha.valorCent; }
+        saida.push(linha);
+      }
+      return { linhas: saida, cabecalho: cab >= 0, colunas: col, ignoradas, cortadas };
     }
     // Envio das imagens: st.enviadas["id|visao"] guarda a assinatura da imagem enviada;
     // se a prestação muda depois, o estado vira 'mudou'.
@@ -410,7 +968,21 @@
       if (lista.length) st.pendentes[cobId] = lista; else delete st.pendentes[cobId];
     }
 
-    function registrarBaixa(cobId, texto, conta, tipo) {
+    // Data do recebimento (entrada que vai ao caixa): do início da semana da prestação até hoje (data local),
+    // nunca no futuro. Vazio = hoje. Devolve { ok, data:'AAAA-MM-DD' } ou { erro }.
+    const diaBr = iso => `${iso.slice(8, 10)}/${iso.slice(5, 7)}`;
+    function dataRecebimento(texto) {
+      const s = String(texto ?? '').trim(), hoje = hojeLocal(), ini = st.semana.ini;
+      const d = s || hoje;
+      if (hoje < ini) return { erro: `A semana da prestação começa em ${diaBr(ini)}, depois de hoje. Confira as datas da semana antes de receber.` };
+      if (!dataValida(d) || somarDias(d, 0) !== d) return { erro: `Data do recebimento inválida. Escolha um dia de ${diaBr(ini)} até hoje.` };
+      if (d > hoje) return { erro: `A data do recebimento não pode ser depois de hoje (${diaBr(hoje)}).` };
+      if (d < ini) return { erro: `A data do recebimento não pode ser antes do início da semana da prestação (${diaBr(ini)}).` };
+      return { ok: true, data: d };
+    }
+    // data (opcional, só no recebimento que vai ao caixa): ver dataRecebimento. Sem o argumento (chamada
+    // antiga) o recebimento fica sem data e o caixa usa o dia do lançamento, como antes.
+    function registrarBaixa(cobId, texto, conta, tipo, data) {
       if (travada()) return erroTravada();
       const v = lerValor(texto);
       if (Number.isNaN(v) || v <= 0) return { erro: 'Informe um valor maior que zero.' };
@@ -423,7 +995,10 @@
         return { ok: true, sentido, baixa: clone(b) };
       }
       if (sentido === 'entrada') {
+        const dr = data === undefined ? null : dataRecebimento(data);
+        if (dr && dr.erro) return dr;
         const b = { id: ++st.seq, valor: v, conta: conta || '', tipo: 'pagamento', sentido, codigo: null, caixa: 'pendente', criadoEm: agoraIso() };
+        if (dr) b.data = dr.data;
         (st.baixas[cobId] = st.baixas[cobId] || []).push(b);
         return { ok: true, sentido, baixa: clone(b) };
       }
@@ -727,18 +1302,51 @@
     // ---------- fechamento ----------
     // Entrada avulsa: já recebida (vai direto para o caixa). Saída (pagamento): pago = false (em aberto,
     // não enviado) | 'pendente' (enviado, aguardando o Financeiro) | 'recusado' | true (aprovado).
-    function addAvulso(tipo, descricao, texto, conta, enviar) {
+    // data (opcional, só na entrada): a data do recebimento (ver dataRecebimento); pagamento não tem data aqui
+    // (a data dele é a da aprovação no Financeiro)
+    function addAvulso(tipo, descricao, texto, conta, enviar, data) {
       if (travada()) return erroTravada();
       const v = lerValor(texto);
       if (!String(descricao || '').trim()) return { erro: 'Informe a descrição.' };
       if (Number.isNaN(v) || v <= 0) return { erro: 'Informe um valor maior que zero.' };
       const saida = tipo === 'saida', envia = saida && enviar === true;
       if ((!saida || envia) && !conta) return { erro: 'Escolha a conta.' };
+      const dr = saida || data === undefined ? null : dataRecebimento(data);
+      if (dr && dr.erro) return dr;
       const a = saida
         ? { id: ++st.seq, tipo: 'saida', descricao: String(descricao).trim(), valor: v, conta: envia ? conta : '', pago: envia ? 'pendente' : false, codigo: null, criadoEm: agoraIso() }
         : { id: ++st.seq, tipo: 'entrada', descricao: String(descricao).trim(), valor: v, conta, pago: true, codigo: null, caixa: 'pendente', criadoEm: agoraIso() };
+      if (dr) a.data = dr.data;
       st.avulsos.push(a);
       return { ok: true, avulso: clone(a) };
+    }
+    // Corrige descrição e valor de um pagamento avulso EM ABERTO (ainda não foi ao Financeiro).
+    // Enviado / aguardando / recusado / aprovado: não muda aqui (cancele o envio antes).
+    function editarAvulso(id, descricao, texto) {
+      if (travada()) return erroTravada();
+      const a = st.avulsos.find(x => mesmoId(x.id, id));
+      if (!a || a.tipo !== 'saida') return { erro: 'Pagamento não encontrado.' };
+      if (a.pago === true || a.aprovadoAguardando) return { erro: 'Esse pagamento já foi aprovado no Financeiro.' };
+      if (a.pago !== false || a.codigo) return { erro: 'Esse pagamento já foi enviado ao Financeiro. Cancele o envio antes de editar.' };
+      const v = lerValor(texto);
+      if (!String(descricao || '').trim()) return { erro: 'Informe a descrição.' };
+      if (Number.isNaN(v) || v <= 0) return { erro: 'Informe um valor maior que zero.' };
+      a.descricao = String(descricao).trim(); a.valor = v;
+      return { ok: true, avulso: clone(a) };
+    }
+    // Conta de costume (só sugestão: a folha abre com ela marcada e dá para trocar).
+    // cobId = cobrança (gerente ou rede) ou null = avulsos. sentido = 'entrada' | 'saida'.
+    function lembrarConta(cobId, sentido, conta) {
+      if (travada()) return erroTravada();
+      if (!conta || (sentido !== 'entrada' && sentido !== 'saida')) return { ok: false };
+      const alvo = cobId ? (st.contaDe[cobId] = st.contaDe[cobId] || {}) : st.contaAvulso;
+      alvo[sentido] = String(conta);
+      return { ok: true };
+    }
+    // A conta lembrada, só se ela ainda existir em Contas (senão null)
+    function contaLembrada(cobId, sentido) {
+      const m = cobId ? st.contaDe[cobId] : st.contaAvulso, c = m && m[sentido];
+      return c && st.contas.includes(c) ? c : null;
     }
     // "Enviar para aprovação" (também reenvia um recusado — isso vale mesmo com a semana fechada,
     // como o reenvio das cobranças: não muda nada da semana até o Financeiro aprovar)
@@ -957,13 +1565,47 @@
     }
 
     // ---------- vales ----------
-    function criarVale(gerenteId, cod, texto, obs, periodo) {
+    // parcela (opcional): quanto o gerente paga por semana. Só sugere o desconto na prestação (chip "usar"):
+    // nada é descontado sem o usuário tocar.
+    const lerParcela = t => (String(t ?? '').trim() === '' ? 0 : lerValor(t));
+    function criarVale(gerenteId, cod, texto, obs, periodo, parcela) {
       const v = lerValor(texto);
       if (!gerente(gerenteId)) return { erro: 'Escolha o gerente.' };
       if (!String(cod || '').trim()) return { erro: 'Informe o código do vale.' };
       if (Number.isNaN(v) || v <= 0) return { erro: 'O valor do vale precisa ser maior que zero.' };
-      st.vales.push({ id: 'v' + (++st.seq), gerenteId, cod: String(cod).trim(), valor: v, saldo: v, obs: String(obs || '').trim(), periodo: String(periodo || '').trim(), quitado: false, log: [`Vale criado com ${brl(v)}`] });
+      const p = lerParcela(parcela);
+      if (Number.isNaN(p) || p < 0) return { erro: 'Parcela por semana: informe um valor positivo (ou deixe vazio).' };
+      const vale = { id: 'v' + (++st.seq), gerenteId, cod: String(cod).trim(), valor: v, saldo: v, obs: String(obs || '').trim(), periodo: String(periodo || '').trim(), quitado: false, log: [`Vale criado com ${brl(v)}${p ? ` · parcela ${num(p)} por semana` : ''}`] };
+      if (p) vale.parcela = p;
+      st.vales.push(vale);
       return { ok: true };
+    }
+    // Código, "Como vai pagar", período e parcela: textos fora do cálculo, editáveis mesmo depois de desconto
+    // (cada mudança vai para o histórico do vale). O gerente e o valor não mudam aqui.
+    function editarDadosVale(id, dados) {
+      if (travada()) return erroTravada();
+      const v = st.vales.find(x => x.id === id);
+      if (!v) return { erro: 'Vale não encontrado.' };
+      const d = dados || {}, novo = {};
+      if (d.cod !== undefined) { novo.cod = String(d.cod ?? '').trim(); if (!novo.cod) return { erro: 'Informe o código do vale.' }; }
+      if (d.obs !== undefined) novo.obs = String(d.obs ?? '').trim();
+      if (d.periodo !== undefined) novo.periodo = String(d.periodo ?? '').trim();
+      if (d.parcela !== undefined) {
+        novo.parcela = lerParcela(d.parcela);
+        if (Number.isNaN(novo.parcela) || novo.parcela < 0) return { erro: 'Parcela por semana: informe um valor positivo (ou deixe vazio).' };
+      }
+      const txt = s => (s ? `"${s}"` : '—'), mud = [];
+      if (novo.cod !== undefined && novo.cod !== v.cod) mud.push(`código ${v.cod} → ${novo.cod}`);
+      if (novo.obs !== undefined && novo.obs !== (v.obs || '')) mud.push(`como vai pagar ${txt(v.obs)} → ${txt(novo.obs)}`);
+      if (novo.periodo !== undefined && novo.periodo !== (v.periodo || '')) mud.push(`período ${txt(v.periodo)} → ${txt(novo.periodo)}`);
+      if (novo.parcela !== undefined && novo.parcela !== (v.parcela || 0)) mud.push(`parcela por semana ${v.parcela ? num(v.parcela) : '—'} → ${novo.parcela ? num(novo.parcela) : '—'}`);
+      if (!mud.length) return { ok: true, mudou: 0 };
+      if (novo.cod !== undefined) v.cod = novo.cod;
+      if (novo.obs !== undefined) v.obs = novo.obs;
+      if (novo.periodo !== undefined) v.periodo = novo.periodo;
+      if (novo.parcela !== undefined) { if (novo.parcela) v.parcela = novo.parcela; else delete v.parcela; }
+      (v.log = v.log || []).push(`Dados editados na semana ${rotuloSemana()}: ${mud.join('; ')}`);
+      return { ok: true, mudou: mud.length };
     }
     const valeTeveDesconto = v => v.saldo !== v.valor || v.descontado || v.quitado;
     const descontoAgendado = id => Object.entries(st.lanc).filter(([, l]) => l.valesAplicados && l.valesAplicados[id]).map(([gid, l]) => ({ gid, valor: l.valesAplicados[id] }));
@@ -997,6 +1639,37 @@
       v.valor = val; v.saldo = val;
       if (obs !== undefined) v.obs = String(obs).trim();
       return { ok: true };
+    }
+    // Vale que JÁ teve desconto, digitado errado (ex.: 1.000 em vez de 10.000): o que já foi pago fica
+    // (pago = valor − saldo) e o saldo novo = valor novo − pago. Nada é descontado aqui (sem parcela automática).
+    // contaCorrecaoVale só confere e calcula (a frase da folha usa); corrigirValorVale grava.
+    function contaCorrecaoVale(id, texto) {
+      const v = st.vales.find(x => x.id === id);
+      if (!v) return { erro: 'Vale não encontrado.' };
+      if (v.quitado) return { erro: 'Este vale já está quitado; não dá para corrigir o valor.' };
+      const val = lerValor(texto), pago = v.valor - v.saldo;
+      if (Number.isNaN(val) || val <= 0) return { erro: 'O valor do vale precisa ser maior que zero.', pago };
+      const saldo = val - pago;
+      if (saldo < 0) return { erro: `O valor novo não pode ser menor que o já pago (${brl(pago)}).`, pago };
+      const agendado = descontoAgendado(id).reduce((t, a) => t + a.valor, 0);
+      if (saldo < agendado) return { erro: `Já há desconto de ${brl(agendado)} marcado nesta semana e o saldo novo seria ${brl(saldo)}. Diminua o desconto antes.`, pago };
+      return { ok: true, pago, valorAntes: v.valor, valorNovo: val, saldoAntes: v.saldo, saldoNovo: saldo, agendado };
+    }
+    function corrigirValorVale(id, texto, motivo) {
+      if (travada()) return erroTravada();
+      const v = st.vales.find(x => x.id === id);
+      if (!v) return { erro: 'Vale não encontrado.' };
+      if (!v.quitado && !valeTeveDesconto(v)) return { erro: 'Este vale ainda não teve desconto: use "Corrigir valor".' };
+      const c = contaCorrecaoVale(id, texto);
+      if (c.erro) return c;
+      const m = String(motivo ?? '').trim();
+      if (!m) return { erro: 'Escreva o motivo da correção.' };
+      if (c.valorNovo === v.valor) return { ok: true, mudou: 0 };
+      v.valor = c.valorNovo; v.saldo = c.saldoNovo;
+      (v.log = v.log || []).push(`Valor corrigido na semana ${rotuloSemana()}: valor ${num(c.valorAntes)} → ${num(c.valorNovo)}; saldo ${num(c.saldoAntes)} → ${num(c.saldoNovo)}. Motivo: ${m}`);
+      // saldo zerado: como no fechamento da semana quando o desconto zera o saldo (vai para Quitados)
+      if (!c.saldoNovo) { v.quitado = true; v.log.push('Saldo zerou com a correção: vale quitado'); }
+      return Object.assign({ ok: true, mudou: 1, motivo: m, quitou: !c.saldoNovo }, c);
     }
     function excluirVale(id) {
       if (travada()) return erroTravada();
@@ -1102,12 +1775,59 @@
       if (st.pdf) analisarPdf();
       return { ok: true };
     }
+    // Rede criada por engano: só sai vazia (ou só com o responsável, sem movimento), sem dívida e sem
+    // dinheiro lançado na cobrança dela. O responsável volta a ter prestação individual.
+    // '' = pode excluir; senão, o que falta
+    function motivoNaoExcluirRede(id) {
+      if (travada()) return erroFechadaCad().erro;
+      const r = st.redes.find(x => x.id === id);
+      if (!r) return 'Rede não encontrada.';
+      const outros = r.gerencias.filter(x => x !== r.responsavel);
+      if (outros.length) return `A ${r.nome} ainda tem ${outros.length === 1 ? 'o membro' : 'os membros'} ${outros.map(x => (gerente(x) || {}).nome || x).join(', ')}. Tire cada um na ficha dele (seção Rede) antes de excluir.`;
+      const resp = r.gerencias.includes(r.responsavel) ? gerente(r.responsavel) : null;
+      if (resp && temMovimento(resp.id)) return `${resp.nome} (responsável) já tem movimento nesta semana: a rede só pode ser excluída a partir da próxima semana.`;
+      if (st.dividas[id]) return `A ${r.nome} tem dívida guardada de ${brl(st.dividas[id])}. Zere a dívida antes de excluir.`;
+      if ((st.baixas[id] || []).length || (st.pendentes[id] || []).length) return `A ${r.nome} tem recebimento ou pagamento lançado. Não dá para excluir.`;
+      return '';
+    }
+    function excluirRede(id) {
+      const motivo = motivoNaoExcluirRede(id);
+      if (motivo) return { erro: motivo };
+      const r = st.redes.find(x => x.id === id);
+      const resp = r.gerencias.includes(r.responsavel) ? gerente(r.responsavel) : null;
+      st.redes = st.redes.filter(x => x.id !== id);
+      for (const g of st.gerentes) if (g.rede && g.rede.id === id) delete g.rede;
+      delete st.dividas[id]; delete st.enviadas[id + '|rede'];
+      if (st.pdf) analisarPdf();
+      return { ok: true, aviso: `${r.nome} excluída.${resp ? ` ${resp.nome} volta a ter prestação individual.` : ''}` };
+    }
+    // Tabela nova (id 'tab-…') entra aqui também. O nome é obrigatório.
     function salvarTabela(t) {
       if (travada()) return erroFechadaCad();
+      if (!t || !String(t.nome || '').trim()) return { erro: 'Informe o nome da tabela.' };
       const i = st.tabelas.findIndex(x => x.id === t.id);
-      if (i < 0) return { erro: 'Tabela não encontrada.' };
-      st.tabelas[i] = Object.assign(clone(t), { faixas: clone(t.faixas).sort((a, b) => a.min - b.min) });
+      if (i < 0 && !/^tab-/.test(String(t.id || ''))) return { erro: 'Tabela não encontrada.' };
+      const trocouNome = i < 0 || up(st.tabelas[i].nome) !== up(t.nome);
+      if (trocouNome && st.tabelas.some(x => x.id !== t.id && up(x.nome) === up(t.nome))) return { erro: 'Já existe uma tabela com esse nome.' };
+      const nova = Object.assign(clone(t), { nome: String(t.nome).trim(), faixas: clone(t.faixas || []).sort((a, b) => a.min - b.min) });
+      if (i >= 0) st.tabelas[i] = nova; else st.tabelas.push(nova);
       return { ok: true };
+    }
+    // logins (de qualquer gerente, inativos incluídos) que usam a tabela como "Ajuda por faixa"
+    function quemUsaTabela(id) {
+      const out = [];
+      for (const g of st.gerentes) for (const l of (g.logins || [])) if (l && l.tabelaAjudaId === id) out.push({ gerenteId: g.id, gerente: g.nome, login: l.login });
+      return out;
+    }
+    function excluirTabela(id) {
+      if (travada()) return erroFechadaCad();
+      if (id === 'escalonado') return { erro: 'A tabela do escalonado não pode ser excluída.' };
+      const t = st.tabelas.find(x => x.id === id);
+      if (!t) return { erro: 'Tabela não encontrada.' };
+      const uso = quemUsaTabela(id);
+      if (uso.length) return { erro: `A tabela ${t.nome} é usada por: ${uso.map(u => `${u.gerente} (${u.login})`).join(', ')}. Troque a "Ajuda por faixa" desses logins antes.` };
+      st.tabelas = st.tabelas.filter(x => x.id !== id);
+      return { ok: true, aviso: `Tabela ${t.nome} excluída.` };
     }
     function setSocioPct(i, texto) {
       if (travada()) return erroFechadaCad();
@@ -1115,6 +1835,63 @@
       if (Number.isNaN(p)) return { erro: 'Percentual inválido (0 a 100).' };
       st.socios[i].pct = p;
       return { ok: true };
+    }
+    // Sócios: a soma precisa dar 100% para fechar a semana (o fechamento continua barrando).
+    // As semanas encerradas ficam como estavam (guardadas em fut_semanas).
+    const nomeSocioRepetido = (nome, menos) => st.socios.some((s, j) => j !== menos && up(s.nome) === up(nome));
+    function addSocio(nome, pctTexto) {
+      if (travada()) return erroFechadaCad();
+      const n = String(nome ?? '').trim();
+      if (!n) return { erro: 'Informe o nome do sócio.' };
+      if (nomeSocioRepetido(n, -1)) return { erro: 'Já existe um sócio com esse nome.' };
+      const p = String(pctTexto ?? '').trim() === '' ? 0 : lerPct(pctTexto);
+      if (Number.isNaN(p)) return { erro: 'Percentual inválido (0 a 100).' };
+      st.socios.push({ nome: n, pct: p });
+      return { ok: true };
+    }
+    function renomearSocio(i, nome) {
+      if (travada()) return erroFechadaCad();
+      const s = st.socios[i]; if (!s) return { erro: 'Sócio não encontrado.' };
+      const n = String(nome ?? '').trim();
+      if (!n) return { erro: 'Informe o nome do sócio.' };
+      if (nomeSocioRepetido(n, i)) return { erro: 'Já existe um sócio com esse nome.' };
+      s.nome = n;
+      return { ok: true };
+    }
+    function removerSocio(i) {
+      if (travada()) return erroFechadaCad();
+      const s = st.socios[i]; if (!s) return { erro: 'Sócio não encontrado.' };
+      st.socios.splice(i, 1);
+      return { ok: true };
+    }
+    // Contas: o nome também está nos lançamentos (e no Financeiro, "Futebol (ENTRADA) · conta").
+    // Renomear só mexe na lista; com lançamento usando o nome, não renomeia.
+    function usoConta(nome) {
+      let n = 0;
+      for (const l of Object.values(st.baixas)) n += (l || []).filter(b => b && b.conta === nome).length;
+      for (const l of Object.values(st.pendentes)) n += (l || []).filter(p => p && p.conta === nome).length;
+      n += st.avulsos.filter(a => a && a.conta === nome).length;
+      return n;
+    }
+    function renomearConta(antigo, novoTxt) {
+      if (travada()) return erroFechadaCad();
+      const i = st.contas.indexOf(antigo);
+      if (i < 0) return { erro: 'Conta não encontrada.' };
+      const novo = String(novoTxt ?? '').trim();
+      if (!novo) return { erro: 'Digite o nome da conta.' };
+      if (novo === antigo) return { ok: true, igual: true };
+      if (st.contas.some((c, j) => j !== i && up(c) === up(novo))) return { erro: 'Essa conta já existe.' };
+      const n = usoConta(antigo);
+      if (n) return { erro: `A conta ${antigo} tem ${n} lançamento(s) nesta semana. Renomeie depois de começar a próxima semana.` };
+      st.contas[i] = novo;
+      // conta lembrada (S5): { entrada, saida } por cobrança (st.contaDe) e nos avulsos (st.contaAvulso);
+      // a forma antiga, só o nome em texto, continua aceita. Sem isso a folha abriria em outra conta.
+      const troca = m => { if (m && typeof m === 'object') for (const s of ['entrada', 'saida']) if (m[s] === antigo) m[s] = novo; };
+      if (st.contaDe && typeof st.contaDe === 'object') for (const k of Object.keys(st.contaDe)) { if (st.contaDe[k] === antigo) st.contaDe[k] = novo; else troca(st.contaDe[k]); }
+      troca(st.contaAvulso);
+      // sugestões "pagos na semana passada" do "+ Pagamento"
+      for (const a of st.avulsosAnteriores || []) if (a && a.conta === antigo) a.conta = novo;
+      return { ok: true, nome: novo, aviso: `Conta renomeada: ${antigo} → ${novo}.` };
     }
 
     // ---------- inativar / reativar ----------
@@ -1161,6 +1938,23 @@
       if (st.pdf) analisarPdf();
       return { ok: true, aviso: `${g.nome} reativado. Volta com Semana passada ${brl(semanaPassadaAuto(g))}.` };
     }
+    // Saldo guardado do inativo (o que entra como Semana passada se ele voltar): mesma regra da
+    // Semana passada editável. Aceita sinal (negativo = a favor do gerente). conferido: tira o "(a conferir)".
+    function setSaldoGuardado(gid, texto, conferido) {
+      if (travada()) return erroFechadaCad();
+      const g = gerente(gid);
+      if (!g) return { erro: 'Gerente não encontrado.' };
+      if (g.ativo !== false) return { erro: 'Só dá para corrigir o saldo guardado de gerente inativo. Para gerente ativo, use a Semana passada na prestação.' };
+      const v = lerValor(texto);
+      if (Number.isNaN(v)) return { erro: 'Valor inválido. Ex.: 773,48 ou -120,00' };
+      const de = g.saldoInicial || 0, aConferirAntes = !!g.saldoAConfirmar;
+      g.saldoInicial = v;
+      // o guardado é o que vale se ele voltar (inativo normalmente nem tem semana passada automática)
+      delete st.spAuto[gid]; if (st.lanc[gid]) delete st.lanc[gid].semanaPassada;
+      if (conferido === true) delete g.saldoAConfirmar;
+      else if (conferido === false) g.saldoAConfirmar = true;
+      return { ok: true, de, para: v, conferidoAntes: !aConferirAntes, conferido: !g.saldoAConfirmar, mudou: de !== v || aConferirAntes !== !!g.saldoAConfirmar };
+    }
     // ---------- vendedor novo no PDF ----------
     function ignorarBloco(bloco) {
       const k = up(bloco);
@@ -1184,6 +1978,46 @@
       if (st.pdf) analisarPdf();
       return { ok: true, aviso: `${bloco} agora entra na prestação de ${g.nome}.` };
     }
+    // Desfaz o "Juntar": tira o bloco do gerente (bloco extra ou o "Nome no PDF") e confere o PDF de novo.
+    // desfazer = o que saiu, para voltar exatamente como estava (religarBloco).
+    function desvincularBloco(gid, bloco) {
+      if (travada()) return erroFechadaCad();
+      const g = gerente(gid); if (!g) return { erro: 'Gerente não encontrado.' };
+      const k = up(bloco);
+      const i = (g.extrasPdf || []).findIndex(x => up(x.bloco) === k);
+      let desfazer;
+      if (i >= 0) {
+        const x = g.extrasPdf[i];
+        desfazer = { bloco: x.bloco, logins: x.logins ? clone(x.logins) : null, extra: true, pos: i };
+        g.extrasPdf.splice(i, 1);
+        if (!g.extrasPdf.length) delete g.extrasPdf;
+      } else if (g.blocoPdf && up(g.blocoPdf) === k) {
+        desfazer = { bloco: g.blocoPdf, logins: g.loginsPdf ? clone(g.loginsPdf) : null, extra: false };
+        g.blocoPdf = ''; delete g.loginsPdf;
+      } else return { erro: `${g.nome} não usa o bloco ${bloco} do PDF.` };
+      if (st.pdf) analisarPdf();
+      return { ok: true, desfazer, aviso: `${desfazer.bloco} saiu da prestação de ${g.nome}.` };
+    }
+    function religarBloco(gid, d) {
+      if (travada()) return erroFechadaCad();
+      const g = gerente(gid);
+      if (!g || !d || !d.bloco) return { erro: 'Não deu para desfazer.' };
+      const k = up(d.bloco);
+      if (fontesDe(g).some(f => up(f.bloco) === k)) return { ok: true };
+      // bloco inteiro (todos os logins) que outro gerente já usa: mesma trava do "Juntar"
+      if (!d.logins && st.gerentes.some(x => x.id !== g.id && fontesDe(x).some(f => up(f.bloco) === k))) return { erro: 'Esse nome do PDF já está ligado a outro gerente.' };
+      if (d.extra) {
+        const l = (g.extrasPdf || []).slice();
+        l.splice(Math.min(Number.isInteger(d.pos) ? d.pos : l.length, l.length), 0, { bloco: d.bloco, logins: d.logins ? clone(d.logins) : null });
+        g.extrasPdf = l;
+      } else {
+        if (g.blocoPdf) return { erro: `${g.nome} já tem outro Nome no PDF (${g.blocoPdf}). Ajuste na ficha dele.` };
+        g.blocoPdf = d.bloco; if (d.logins) g.loginsPdf = clone(d.logins);
+      }
+      st.blocosIgnorados = st.blocosIgnorados.filter(x => x !== k);
+      if (st.pdf) analisarPdf();
+      return { ok: true, aviso: `${d.bloco} voltou para a prestação de ${g.nome}.` };
+    }
 
     // ---------- semana seguinte ----------
     // Começa a semana seguinte. Devolve { ok, arquivo, aplicados }: arquivo = semana encerrada inteira
@@ -1194,6 +2028,17 @@
       const relatorios = clone({ recebimentos: relRecebimentos(calcFech), pagamentos: relPagamentos(calcFech), fechamento: relFechamento(calcFech) });
       const arquivo = { uid: 'futsem-' + st.semana.ini, ini: st.semana.ini, fim: st.semana.fim, rotulo: rotuloSemana(), fechada: clone(f), relatorios, estado: exportar() };
       st.historico = (st.historico || []).concat([{ uid: arquivo.uid, ini: arquivo.ini, fim: arquivo.fim, rotulo: arquivo.rotulo, saldoReal: relatorios.fechamento.saldoReal }]).slice(-60);
+      // marca do PDF da semana encerrada (gerado em + TOTAL BANCA): o PDF da semana nova é comparado com ela
+      st.pdfAnterior = st.totalBanca ? { ini: arquivo.ini, rotulo: arquivo.rotulo, gerado: String((st.pdfMeta || {}).gerado || ''),
+        totalBanca: { producao: st.totalBanca.producao, liquido: st.totalBanca.liquido } } : null;
+      // pagamentos avulsos pagos (aprovados) da semana encerrada: viram sugestão no "+ Pagamento" da semana nova
+      // (pagamento de cobrança que entrou como avulso — origem 'cobranca' — não é avulso de repetir)
+      const pagos = [];
+      for (const a of st.avulsos) {
+        if (a.tipo !== 'saida' || a.pago !== true || !(a.valor > 0) || a.origem === 'cobranca') continue;
+        if (!pagos.some(x => x.descricao === a.descricao && x.valor === a.valor)) pagos.push({ descricao: a.descricao, valor: a.valor, conta: a.conta || '' });
+      }
+      st.avulsosAnteriores = pagos.slice(0, 12);
       const ini = somarDias(st.semana.ini, 7);
       st.semana = { ini, fim: somarDias(ini, 6), uid: 'futsem-' + ini };
       const sp = {};
@@ -1209,7 +2054,7 @@
       st.lanc = {}; st.baixas = {}; st.enviadas = {};
       // pagamento avulso não aprovado continua (em aberto, aguardando ou recusado)
       st.avulsos = st.avulsos.filter(a => a.tipo === 'saida' && a.pago !== true);
-      st.pdf = null; st.pdfInfo = null; st.totalBanca = null; st.pdfMeta = null; st.fechada = null;
+      st.pdf = null; st.pdfInfo = null; st.totalBanca = null; st.pdfMeta = null; st.fechada = null; st.pdfCorrecoes = {};
       // st.pendentes continua (chave = cobrança, que não muda de uma semana para outra);
       // aprovação que chegou com a semana fechada entra agora, na semana nova
       const aplicados = aplicarAprovacoesGuardadas();
@@ -1308,20 +2153,32 @@
       }
       return info;
     }
-    function mensagemWhatsApp() { return st.mensagemModelo; }
+    // {nome} (quem recebe) e {semana} na mensagem; {falta} e {semana} no lembrete. Sem variáveis o texto fica igual.
+    function trocarVars(modelo, vars) {
+      const v = vars || {};
+      return String(modelo ?? '').replace(/\{(nome|semana|falta)\}/g, (x, k) => (v[k] !== undefined && v[k] !== null ? String(v[k]) : x));
+    }
+    function mensagemWhatsApp(vars) { return vars ? trocarVars(st.mensagemModelo, { nome: vars.nome, semana: vars.semana }) : st.mensagemModelo; }
+    function lembreteWhatsApp(vars) {
+      const m = typeof st.lembreteModelo === 'string' && st.lembreteModelo.trim() ? st.lembreteModelo : LEMBRETE_PADRAO;
+      return trocarVars(m, vars);
+    }
 
     function exportar() { return clone(st); }
+    // estado salvo com correções: a conferência do PDF é refeita com as que valem (pode ter sido gravada por uma versão antiga)
+    if (st.pdf && (corGravadas || Object.keys(st.pdfCorrecoes).length)) analisarPdf();
 
     return {
-      st, util: { clone, esc, num, brl, lerValor, lerPct, up }, PLANOS,
+      st, util: { clone, esc, num, brl, lerValor, lerPct, up, linhasDeTexto, chaveNome }, PLANOS,
       gerente, ativos, redeDe, lanc, travada, fontesDe, loginsDoGerente, cfgMotor, previewGerente,
       somarCampo, zerarCampo, voltarAutomatico, semanaPassadaAuto,
-      importarPdf, analisarPdf, dadosSemana, calcular, cobrancaDe, semanaPassadaDe, valesDaSemana,
+      importarPdf, analisarPdf, loginPdf, correcoesPdf, corrigirLoginPdf, voltarLoginLido, simularCorrecaoPdf, dadosSemana, calcular, cobrancaDe, semanaPassadaDe, valesDaSemana,
       setCampo, setDivida, aplicarVale, alternarDespesa, addDespesaAvulsa, rmDespesaAvulsa, marcarEnviada,
-      registrarBaixa, removerBaixa, imagensCob, assinaturaImg, envioImg, saiNaProxima, addAvulso, rmAvulso, setNegativoAnterior, movimentos, resumoFechamento, pendencias,
-      fecharSemana, reabrirSemana, criarVale, quitarVale, infoImagem, mensagemWhatsApp, rotuloSemana,
+      addDespesasAvulsas, despesaJaLancada, qualJaLancada, acharGerentePlanilha, lerPlanilhaDespesas,
+      registrarBaixa, dataRecebimento, removerBaixa, imagensCob, assinaturaImg, envioImg, saiNaProxima, addAvulso, rmAvulso, setNegativoAnterior, movimentos, resumoFechamento, pendencias,
+      fecharSemana, reabrirSemana, criarVale, quitarVale, infoImagem, mensagemWhatsApp, lembreteWhatsApp, rotuloSemana,
       situacaoCob, temMovimento, salvarGerente, salvarRede, salvarTabela, setSocioPct, novaSemana,
-      desfazerQuitacao, corrigirVale, excluirVale, valeTeveDesconto, descontoAgendado,
+      desfazerQuitacao, corrigirVale, excluirVale, valeTeveDesconto, descontoAgendado, contaCorrecaoVale, corrigirValorVale,
       pagarAvulso, desfazerPagamentoAvulso, setDevendoBsx, relRecebimentos, relPagamentos, relFechamento,
       inativarGerente, cancelarInativacao, reativarGerente, ignorarBloco, desfazerIgnorar, vincularBloco,
       // sistema real: estado salvo, aprovação no Financeiro, caixa
@@ -1330,6 +2187,11 @@
       definirCodigoAvulso, marcarErroAvulso, marcarCaixa, marcarCaixaAvulso, semanaTemDinheiro, trocarSemana,
       // gravação antecipada do estorno, pagamento desfeito no Financeiro
       marcarEstorno, marcarEstornoAvulso, estornosPendentes, reverterAprovacao, codigosAprovadosDaSemana,
+      // corrigir o que já foi lançado e conta de costume
+      editarDespesaAvulsa, setDespesaValor, voltarDespesaCadastro, editarAvulso, lembrarConta, contaLembrada,
+      // corrigir o cadastro depois (vales, contas, tabelas, sócios, redes, blocos do PDF, saldo do inativo)
+      editarDadosVale, desvincularBloco, religarBloco, setSaldoGuardado, motivoNaoExcluirRede, excluirRede, quemUsaTabela, excluirTabela,
+      addSocio, renomearSocio, removerSocio, usoConta, renomearConta,
     };
   }
 

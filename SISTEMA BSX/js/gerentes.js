@@ -14,10 +14,56 @@
   let __savingTimeout = null;
   let __submitting = false;
   let __lastRenderTime = 0;
+  let __editSeq = 0;          // ✅ cada EDITAR/Limpar/salvar invalida a busca de edição anterior
+  let __editLoading = false;  // ✅ true enquanto busca no banco o gerente clicado em EDITAR
+  const EDIT_TIMEOUT_MS = 15000; // ✅ limite da busca do EDITAR; passou disso = falha (avisa e libera o Salvar)
 
   const uidFn = (typeof window.uid === 'function')
     ? window.uid
     : function() { return 'g_'+Math.random().toString(36).slice(2,10)+Date.now().toString(36).slice(-4); };
+
+  // ============================================
+  // NORMALIZAÇÃO - lê linha do banco (snake_case) ou window.gerentes (camelCase)
+  // (booleanos com ?? para respeitar false explícito)
+  // ============================================
+  function norm(g) {
+    g = g || {};
+    return {
+      nome: g.nome ?? '',
+      numero: g.numero ?? '',
+      comissao: Number(g.comissao) || 0,
+      comissao2: Number(g.comissao2) || 0,
+      endereco: g.endereco ?? '',
+      telefone: g.telefone ?? '',
+      email: g.email ?? '',
+      obs: g.obs || g.observacoes || '',
+      baseCalculo: g.base_calculo || g.baseCalculo || 'COLETAS_MENOS_DESPESAS',
+      porRota: !!(g.comissao_por_rota_positiva ?? g.comissaoPorRotaPositiva),
+      temSegunda: !!(g.tem_segunda_comissao ?? g.temSegundaComissao),
+      temSaldo: !!(g.tem_saldo_acumulado ?? g.temSaldoAcumulado),
+      mensal: !!g.mensal
+    };
+  }
+
+  // ✅ Enquanto carrega a edição, o Salvar fica bloqueado (ver onSubmit)
+  function setCarregando(form, on) {
+    __editLoading = !!on;
+    const btn = form && form.querySelector('#btnSalvarGerente');
+    if (btn && !__saving) btn.disabled = !!on;
+  }
+
+  // ✅ Volta o formulário para "novo gerente" e cancela busca de EDITAR pendente
+  function limparEdicao(form) {
+    __editSeq++;
+    setCarregando(form, false);
+    form.reset();
+    form.removeAttribute('data-editing-uid');
+    delete form.dataset.editingUid;
+    delete form.dataset.baseOriginal;
+    form.querySelectorAll('select[name="comissao"] option[data-extra]').forEach(function(o) { o.remove(); });
+    const div2Com = document.getElementById('segundaComissaoDiv');
+    if (div2Com) div2Com.style.display = 'none';
+  }
 
   // ============================================
   // LEITURA - Usa window.gerentes (já carregado pelo supabase-init.js)
@@ -58,6 +104,12 @@
       console.warn('[Gerentes] ⚠️ Já está salvando, aguarde...');
       return false;
     }
+
+    // ✅ Dados do gerente clicado em EDITAR ainda não chegaram do banco
+    if (__editLoading) {
+      window.showNotification('Aguarde: carregando os dados do gerente...', 'info');
+      return false;
+    }
     
     __submitting = true;
     const form = e.currentTarget;
@@ -90,6 +142,14 @@
       // ✅ NOVO: Periodicidade da prestação (padrão semanal)
       const mensal = !!fd.get('mensal');
 
+      let baseCalculo = comissaoPorRotaPositiva ? 'COLETAS' : String(fd.get('baseCalculo') || 'COLETAS_MENOS_DESPESAS').toUpperCase().replace(/-/g, '_');
+      // ✅ Edição: se a base na tela equivale à original (o cálculo só testa 'COLETAS'), regrava a ORIGINAL
+      // (não troca COLETAS_MENOS_DESPESAS por COLETAS_DESPESAS só por abrir e salvar)
+      const baseOriginal = form.dataset.baseOriginal || '';
+      if (uidEditing && baseOriginal && (baseCalculo === 'COLETAS') === (baseOriginal.toUpperCase() === 'COLETAS')) {
+        baseCalculo = baseOriginal;
+      }
+
       const g = {
         nome,
         comissao: Number(fd.get('comissao')||0) || 0,
@@ -99,7 +159,7 @@
         email: String(fd.get('email')||'').trim(),
         obs: String(fd.get('obs')||'').trim(),
         observacoes: String(fd.get('obs')||'').trim(),
-        base_calculo: comissaoPorRotaPositiva ? 'COLETAS' : String(fd.get('baseCalculo') || 'COLETAS_MENOS_DESPESAS').toUpperCase().replace(/-/g, '_'),
+        base_calculo: baseCalculo,
         comissao_por_rota_positiva: comissaoPorRotaPositiva,
         tem_segunda_comissao: temSegundaComissao,
         comissao2: temSegundaComissao ? comissao2Value : 0,
@@ -117,10 +177,11 @@
         await window.SupabaseAPI.gerentes.create(g);
       }
       
-      form.reset();
-      form.removeAttribute('data-editing-uid');
-      delete form.dataset.editingUid;
+      limparEdicao(form);
       
+      // ✅ Atualiza window.gerentes já (senão tabela e outras telas ficam até 30 s com dado velho)
+      try { await window.recarregarGerentes?.(); } catch (_) {}
+      __lastRenderTime = 0; // força o render mesmo se houve outro há menos de 500 ms
       await render();
       
       window.showNotification('Gerente salvo com sucesso!', 'success');
@@ -179,16 +240,17 @@
     const tb = document.getElementById('tbodyGerentes');
     if (tb){
       tb.innerHTML = arr.length ? arr.map(function(g) {
-        const com = (Number(g.comissao)||0).toFixed(0);
-        const com2 = g.tem_segunda_comissao ? (' + ' + (Number(g.comissao2)||0).toFixed(0) + '%') : '';
+        const n = norm(g); // ✅ aceita snake_case (banco) e camelCase (window.gerentes)
+        const com = n.comissao.toFixed(0);
+        const com2 = n.temSegunda ? (' + ' + n.comissao2.toFixed(0) + '%') : '';
         return '<tr data-context="gerentes" data-uid="' + g.uid + '">' +
-          '<td>' + esc(g.nome) + '</td>' +
-          '<td>' + esc(g.numero||'') + '</td>' +
-          '<td>' + esc(g.endereco||'') + '</td>' +
-          '<td>' + esc(g.telefone||'') + '</td>' +
-          '<td>' + esc(g.email||'') + '</td>' +
+          '<td>' + esc(n.nome) + '</td>' +
+          '<td>' + esc(n.numero) + '</td>' +
+          '<td>' + esc(n.endereco) + '</td>' +
+          '<td>' + esc(n.telefone) + '</td>' +
+          '<td>' + esc(n.email) + '</td>' +
           '<td>' + com + '%' + com2 + '</td>' +
-          '<td>' + esc(g.obs||'') + '</td>' +
+          '<td>' + esc(n.obs) + '</td>' +
           '<td class="tv-right">' +
             '<button type="button" class="btn btn-gerente-edit" data-edit-gerente="' + g.uid + '">EDITAR</button> ' +
             '<button type="button" class="btn danger btn-gerente-del" data-del-gerente="' + g.uid + '">EXCLUIR</button>' +
@@ -260,6 +322,12 @@
     
     console.log('[Gerentes] Ação:', btnDel ? 'EXCLUIR' : 'EDITAR', 'UID:', uid);
     
+    // ✅ EDITAR: preenche só com a linha completa e atual do banco (nunca do cache window.gerentes)
+    if (!btnDel) {
+      await abrirEdicao(uid);
+      return;
+    }
+    
     const arr = await read();
     const g   = arr.find(function(x) { return x.uid === uid; });
     
@@ -289,66 +357,128 @@
       
       return;
     }
+  }
 
-    if (btnEdit){
-      const f = document.getElementById('formGerente');
-      if (!f) return;
-
-      f.dataset.editingUid = g.uid;
-
-      const setVal = function(name, val) {
-        const el = f.querySelector('[name="' + name + '"]');
-        if (el) el.value = val || '';
-      };
-
-      setVal('nome', g.nome);
-      setVal('comissao', String(Number(g.comissao) || 0));
-      setVal('numero', g.numero);
-      setVal('endereco', g.endereco);
-      setVal('telefone', g.telefone);
-      setVal('email', g.email);
-      setVal('obs', g.obs || g.observacoes);
-
-      const baseCalcEl = f.querySelector('[name="baseCalculo"]');
-      if (baseCalcEl) {
-        const baseCalc = (g.base_calculo || 'COLETAS_MENOS_DESPESAS').toLowerCase().replace(/_/g, '-');
-        baseCalcEl.value = baseCalc;
+  // ============================================
+  // EDIÇÃO - busca a linha completa e atual no banco
+  // ============================================
+  async function buscarGerenteBanco(uid) {
+    const api = window.SupabaseAPI?.gerentes;
+    if (!api) return null;
+    try {
+      let row = await api.getByUid(uid);
+      if (!row) {
+        const arr = await api.getAll();
+        row = (Array.isArray(arr) ? arr : []).find(function(x) { return String(x.uid || x.id) === String(uid); }) || null;
       }
-
-      const rotaPosEl = f.querySelector('[name="comissaoPorRotaPositiva"]');
-      if (rotaPosEl) rotaPosEl.checked = !!g.comissao_por_rota_positiva;
-
-      const tem2ComEl = f.querySelector('[name="temSegundaComissao"]');
-      if (tem2ComEl) tem2ComEl.checked = !!g.tem_segunda_comissao;
-
-      const com2El = f.querySelector('[name="comissao2"]');
-      if (com2El) com2El.value = String(Number(g.comissao2) || 0);
-      
-      // ✅ Mostrar div da 2ª comissão se estiver marcado
-      const div2Com = document.getElementById('segundaComissaoDiv');
-      if (div2Com) div2Com.style.display = g.tem_segunda_comissao ? 'block' : 'none';
-
-      // ✅ NOVO: Carregar checkbox de saldo acumulado
-      const temSaldoEl = f.querySelector('[name="temSaldoAcumulado"]');
-      if (temSaldoEl) temSaldoEl.checked = !!g.tem_saldo_acumulado;
-
-      // ✅ NOVO: Carregar checkbox de prestação mensal
-      const mensalEl = f.querySelector('[name="mensal"]');
-      if (mensalEl) mensalEl.checked = !!g.mensal;
-
-      f.scrollIntoView({ behavior:'smooth', block:'center' });
-      
-      const firstInput = f.querySelector('input[name="nome"]');
-      if (firstInput) {
-        setTimeout(function() { firstInput.focus(); }, 300);
-      }
+      return row || null;
+    } catch (error) {
+      console.error('[Gerentes] Erro ao buscar gerente para editar:', error);
+      return null;
     }
+  }
+
+  async function abrirEdicao(uid) {
+    const f = document.getElementById('formGerente');
+    if (!f) return;
+
+    // ✅ Só o último clique vale; Limpar/salvar também invalidam (ver limparEdicao)
+    const seq = ++__editSeq;
+    setCarregando(f, true);
+    // ✅ Banco que não responde (rede travada) conta como falha: senão o Salvar fica bloqueado sem aviso
+    const row = await Promise.race([
+      buscarGerenteBanco(uid),
+      new Promise(function(r) { setTimeout(function() { r(null); }, EDIT_TIMEOUT_MS); })
+    ]);
+    if (seq !== __editSeq) return;
+    setCarregando(f, false);
+
+    if (!row) {
+      window.showNotification('Não consegui carregar os dados completos do gerente. Tente de novo.', 'error');
+      return;
+    }
+
+    preencherEdicao(f, row);
+    f.dataset.editingUid = uid;
+
+    f.scrollIntoView({ behavior:'smooth', block:'center' });
+    
+    const firstInput = f.querySelector('input[name="nome"]');
+    if (firstInput) {
+      setTimeout(function() { firstInput.focus(); }, 300);
+    }
+  }
+
+  function preencherEdicao(f, row) {
+    const g = norm(row);
+
+    const setVal = function(name, val) {
+      const el = f.querySelector('[name="' + name + '"]');
+      if (el) el.value = val || '';
+    };
+
+    setVal('nome', g.nome);
+    setVal('numero', g.numero);
+    setVal('endereco', g.endereco);
+    setVal('telefone', g.telefone);
+    setVal('email', g.email);
+    setVal('obs', g.obs);
+
+    // ✅ Comissão fora da lista (ex.: 35%): cria a opção para não salvar 0
+    const comEl = f.querySelector('[name="comissao"]');
+    if (comEl) {
+      comEl.querySelectorAll('option[data-extra]').forEach(function(o) { o.remove(); });
+      const v = String(g.comissao);
+      const existe = Array.prototype.some.call(comEl.options, function(o) { return o.value === v; });
+      if (!existe) {
+        const op = document.createElement('option');
+        op.value = v;
+        op.textContent = v + '%';
+        op.setAttribute('data-extra', '1');
+        const depois = Array.prototype.find.call(comEl.options, function(o) { return Number(o.value) > g.comissao; });
+        comEl.insertBefore(op, depois || null);
+      }
+      comEl.value = v;
+    }
+
+    // ✅ Base de cálculo: o select só tem 'coletas' e 'coletas-despesas'; guarda o valor original
+    const baseCalcEl = f.querySelector('[name="baseCalculo"]');
+    if (baseCalcEl) {
+      baseCalcEl.value = String(g.baseCalculo).toUpperCase() === 'COLETAS' ? 'coletas' : 'coletas-despesas';
+    }
+    f.dataset.baseOriginal = String(g.baseCalculo);
+
+    const rotaPosEl = f.querySelector('[name="comissaoPorRotaPositiva"]');
+    if (rotaPosEl) rotaPosEl.checked = g.porRota;
+
+    const tem2ComEl = f.querySelector('[name="temSegundaComissao"]');
+    if (tem2ComEl) tem2ComEl.checked = g.temSegunda;
+
+    const com2El = f.querySelector('[name="comissao2"]');
+    if (com2El) com2El.value = String(g.comissao2);
+    
+    // ✅ Mostrar div da 2ª comissão se estiver marcado
+    const div2Com = document.getElementById('segundaComissaoDiv');
+    if (div2Com) div2Com.style.display = g.temSegunda ? 'block' : 'none';
+
+    // ✅ NOVO: Carregar checkbox de saldo acumulado
+    const temSaldoEl = f.querySelector('[name="temSaldoAcumulado"]');
+    if (temSaldoEl) temSaldoEl.checked = g.temSaldo;
+
+    // ✅ NOVO: Carregar checkbox de prestação mensal
+    const mensalEl = f.querySelector('[name="mensal"]');
+    if (mensalEl) mensalEl.checked = g.mensal;
   }
 
   // ============================================
   // INICIALIZAÇÃO
   // ============================================
   function init(){
+    // ✅ core.js (defer, carregado depois) declara um renderGerentes global que desenha a
+    // tabela antiga do localStorage (botões que duplicam gerente). Aqui (DOMContentLoaded,
+    // depois dos scripts defer) garante que o render global é o deste módulo.
+    window.renderGerentes = render;
+
     const form = document.getElementById('formGerente');
     if (form && !form.__wired_gerentes){
       form.__wired_gerentes = true;
@@ -414,8 +544,7 @@
     btnLimpar.addEventListener('click', function() {
       const form = document.getElementById('formGerente');
       if (form) {
-        form.reset();
-        form.removeAttribute('data-editing-uid');
+        limparEdicao(form); // ✅ também cancela EDITAR pendente, base original e 2ª comissão
         window.showNotification('Formulário limpo', 'info');
       }
     });

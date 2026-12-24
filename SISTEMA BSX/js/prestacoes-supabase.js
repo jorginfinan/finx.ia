@@ -65,14 +65,21 @@
       // mas o snapshot garante que a edição funcione sem perda.
       dados: {
         coletas: prestacao.coletas || [],
-        despesas: (prestacao.despesas || []).map(d => ({
-          id: d.id,
-          ficha: d.ficha || '',
-          info: d.info || '',
-          valor: Number(d.valor) || 0,
-          data: d.data || '',
-          _despesaFixaId: d._despesaFixaId || null
-        })),
+        despesas: (prestacao.despesas || []).map(d => {
+          const x = {
+            id: d.id,
+            ficha: d.ficha || '',
+            info: d.info || '',
+            valor: Number(d.valor) || 0,
+            data: d.data || '',
+            _despesaFixaId: d._despesaFixaId || null
+          };
+          // despesas fixas (js/despesas-fixas.js): só grava quando a linha tem o campo
+          ['_fixaVenc', '_fixaGer', '_fixaTipo', '_fixaPerc', '_fixaBase'].forEach(k => {
+            if (d[k] !== undefined && d[k] !== null && d[k] !== '') x[k] = d[k];
+          });
+          return x;
+        }),
         pagamentos: prestacao.pagamentos || [],
         vales: prestacao.vales || [],
         valesSel: prestacao.valesSel || [],

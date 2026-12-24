@@ -113,6 +113,10 @@
           uid: g.uid || g.id, // UID legado
           nome: g.nome || '(sem nome)',
           numero: g.numero || '',
+          endereco: g.endereco ?? '',
+          telefone: g.telefone ?? '',
+          email: g.email ?? '',
+          obs: g.obs || g.observacoes || '',
           comissao: Number(g.comissao) || 0,
           comissao2: Number(g.comissao2) || 0,
           comissaoModo: g.comissao_modo || g.comissaoModo || 'simples',

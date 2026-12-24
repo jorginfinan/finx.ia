@@ -471,25 +471,30 @@ function pcRender(){
   const tbody = document.getElementById('pcDespesasBody');
   if(!tbody) return;
 
+  // escape próprio (window.esc é identidade)
+  const escA = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
   const rows = (prestacaoAtual.despesas||[]);
   tbody.innerHTML = rows.map(d => {
-    const isFixa = d._despesaFixaId ? '📌' : '';
+    const isFixa = !!d._despesaFixaId;
+    const isPerc = d._fixaTipo === 'percentual';
+    const percTxt = String(d._fixaPerc ?? '').replace('.', ',');
     return `
       <tr>
         <td>
-          <input data-id="${d.id}" data-field="ficha" value="${d.ficha||''}" inputmode="numeric" maxlength="5" style="width:80px">
+          <input data-id="${escA(d.id)}" data-field="ficha" value="${escA(d.ficha||'')}" inputmode="numeric" maxlength="5" style="width:80px">
         </td>
-        <td><input data-id="${d.id}" data-field="info"  value="${d.info||''}"></td>
-        <td><input data-id="${d.id}" data-field="valor" type="number" step="0.01" value="${Number(d.valor||0)}"></td>
+        <td><input data-id="${escA(d.id)}" data-field="info"  value="${escA(d.info||'')}"></td>
+        <td><input data-id="${escA(d.id)}" data-field="valor" type="number" step="0.01" value="${Number(d.valor||0)}"${isPerc ? ` readonly title="Calculado: ${escA(percTxt)}% da venda bruta (digite a venda bruta no quadro Despesas fixas)"` : ''}></td>
         <td style="white-space:nowrap">
-          <button class="btn danger" data-del-id="${d.id}" title="Excluir">✕</button>
-          <button class="btn" data-fixar-id="${d.id}" title="Fixar como despesa semanal">${isFixa || '📌'}</button>
+          <button class="btn danger" data-del-id="${escA(d.id)}" title="Excluir">✕</button>
+          <button class="btn${isFixa ? ' df-fixa-on' : ''}" data-fixar-id="${escA(d.id)}" title="${isFixa ? 'Despesa fixa — toque para ver/editar' : 'Fixar esta despesa'}">📌</button>
         </td>
       </tr>
     `;
   }).join('') || '<tr><td colspan="4">Nenhuma despesa.</td></tr>';
 
   pcUpdateTotals(false);
+  try { window.DespesasFixas?.aoRenderizar?.(); } catch (e) { console.warn('[DespesasFixas] aoRenderizar:', e); }
 }
 
 
@@ -1256,7 +1261,9 @@ function carregarDespesasFixas(gerenteId) {
   
   const doGerente = fixas.filter(f => 
     f.gerenteId === gerenteId && 
-    f.empresa === empresa
+    f.empresa === empresa &&
+    // itens gravados pelo js/despesas-fixas.js em modo local: excluída, quinzena/dezena e % não são "toda semana, valor fixo"
+    f.ativo !== false && (!f.periodicidade || f.periodicidade === 'semanal') && f.tipo !== 'percentual'
   );
   
   if (!doGerente.length) return;
@@ -1287,6 +1294,7 @@ function carregarDespesasFixas(gerenteId) {
 
 // ✅ Carregar despesas fixas quando mudar o gerente
 document.getElementById('pcGerente')?.addEventListener('change', function() {
+  if (window.DespesasFixas) return; // o módulo novo (js/despesas-fixas.js) assume
   const gid = this.value;
   if (gid) {
     // Só carrega se a prestação estiver "limpa" (nova)
@@ -1299,6 +1307,7 @@ document.getElementById('pcGerente')?.addEventListener('change', function() {
 
 // Evento para fixar despesa (delegação de eventos)
 document.addEventListener('click', function(e) {
+  if (window.DespesasFixas) return; // o módulo novo (js/despesas-fixas.js) assume o 📌
   const btn = e.target.closest('[data-fixar-id]');
   if (!btn) return;
   
@@ -1326,6 +1335,7 @@ document.addEventListener('click', function(e) {
 
 // Menu para gerenciar despesas fixas
 function abrirGerenciadorDespesasFixas() {
+  if (window.DespesasFixas?.abrirGerenciador) return window.DespesasFixas.abrirGerenciador();
   const fixas = getDespesasFixas();
   const empresa = window.getCompany ? window.getCompany() : 'BSX';
   const empresaFixas = fixas.filter(f => f.empresa === empresa);
